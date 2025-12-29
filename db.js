@@ -1,11 +1,11 @@
 const mysql = require('mysql2');
 
 const connection = mysql.createPool({
-    host: 'mysql.trafficcounting.in',
+    host: 'mysql.trafficcounting.com',
     port: '3306',
-    user: 'traffic_tcs_test',
-    password: 'Htpl@123',
-    database: 'traffic_tcs_test',
+    user: 'trafficcounting',
+    password: '7w%ln2E1ow5&fgrG',
+    database: 'tcs_prod',
     waitForConnections: true,
     multipleStatements: true,
     connectionLimit: 10,
