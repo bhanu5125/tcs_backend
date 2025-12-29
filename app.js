@@ -5,13 +5,13 @@ const cors = require('cors');
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcryptjs");
 const app = express();
-const PORT = 8000;
+const PORT = 9000;
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ limit: "10mb", extended: true }));
 const ExcelJS = require('exceljs');
 const JWT_SECRET = "your-secret-key";
 app.use(cors({
-  origin: ['http://localhost:5174', 'http://localhost:5173', 'https://tcs.trafficcounting.com', 'https://dev.trafficcounting.in'],
+  origin: ['http://localhost:5174', 'http://localhost:5173', 'https://dev.trafficcounting.in', 'https://dev.trafficcounting.in'],
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
@@ -335,7 +335,7 @@ const handleError = (res, error) => {
 };
 
 app.get("/api/get-salary", (req, res) => {
-  const pKey = req.params.pKey;
+  const pKey = req.query.pKey;
   const did = 0;
 
   db.query("CALL sp_GetStaffSalary(?, ?)", [pKey, did], (error, results) => {
@@ -368,8 +368,8 @@ app.get('/api/get-payslip', async (req, res) => {
 });
 
 app.put("/api/update-salaries", (req, res) => {
-  const { key, employees } = req.body;
-  const expectedKey = key;
+  const { pKey, employees } = req.body;
+  const expectedKey = pKey;
 
   if (!Array.isArray(employees) || employees.length === 0) {
     return res.status(400).json({ success: false, error: "No employee records provided" });
@@ -550,14 +550,18 @@ app.post("/api/login", async (req, res) => {
 
 // Get all users
 app.get("/api/get-users", (req, res) => {
-  const query = `
-    SELECT UserId, Username FROM user
-  `;
+  const query = "CALL SP_GetUsers()";
+
   db.query(query, (err, results) => {
-    if (err) return res.status(500).json({ error: "Database error" , err});
-    res.json(results);
+    if (err) {
+      return res.status(500).json({ error: "Database error", details: err });
+    }
+
+    // MySQL stored procedures return results inside an array (results[0])
+    res.json(results[0]);
   });
 });
+
 
 // Get user by ID
 app.get("/api/get-user/:uid", (req, res) => {
@@ -962,7 +966,12 @@ app.post('/api/attendance', (req, res) => {
 app.get('/api/ot-bonus', (req, res) => {
   let year = parseInt(req.query.year);
   let month = parseInt(req.query.month);
-  let deptId = req.query.deptId;
+  let deptId = req.query.deptId || 0;
+  const secretKey = req.query.secretKey || req.headers['x-secret-key'];
+
+  if (!secretKey) {
+    return res.status(400).json({ error: 'Secret key is required' });
+  }
 
   if (!year || !month) {
     const now = new Date();
@@ -970,55 +979,27 @@ app.get('/api/ot-bonus', (req, res) => {
     month = now.getMonth() + 1;
   }
 
-  let sql = `
-    SELECT
-      s.SId AS SID,
-      s.Code AS CODE,
-      s.FirstName AS FIRSTNAME,
-      s.LastName AS SURNAME,
-      d.DeptName AS DEPARTMENT,
-      COALESCE(sma.ot, 0) AS ot,
-      COALESCE(sma.bonus, 0) AS bonus,
-      sma.ot_days AS ot_days
-    FROM staff s
-    JOIN department d ON s.DeptId = d.ID
-    LEFT JOIN staff_ot_bonus sma
-      ON s.SId = sma.staffid
-      AND sma.year = ?
-      AND sma.month = ?
-    WHERE s.IsActive = 1
-  `;
+  const sql = 'CALL sp_GetOTBonus(?, ?, ?, ?)';
+  const params = [year, month, deptId, secretKey];
 
-  const params = [year, month];
-  if (deptId) {
-    sql += ' AND s.DeptId = ?';
-    params.push(deptId);
-  }
-
-  sql += ' ORDER BY s.DeptId, s.Code';
-
-  db.query(sql, params, (err, rows) => {
+  db.query(sql, params, (err, results) => {
     if (err) {
       console.error('GET /api/ot-bonus error:', err);
       return res.status(500).json({ error: 'Server error' });
     }
 
-    res.json(rows.map((s) => ({
-      SID: s.SID,
-      CODE: s.CODE,
-      FIRSTNAME: s.FIRSTNAME,
-      SURNAME: s.SURNAME,
-      DEPARTMENT: s.DEPARTMENT,
-      ot: s.ot,
-      bonus: s.bonus,
-      ot_days: s.ot_days
-    })));
+    res.json(results[0]);
   });
 });
 
 // POST /api/ot-bonus
 app.post('/api/ot-bonus', (req, res) => {
   const records = req.body.records;
+  const secretKey = req.body.secretKey || req.headers['x-secret-key'];
+
+  if (!secretKey) {
+    return res.status(400).json({ error: 'Secret key is required' });
+  }
 
   if (!Array.isArray(records) || records.length === 0) {
     return res.status(400).json({ error: 'records must be a non-empty array' });
@@ -1045,43 +1026,15 @@ app.post('/api/ot-bonus', (req, res) => {
         const bonus = r.bonus || 0;
 
         return new Promise((resolve, reject) => {
-          // First check if record exists
-          const checkSql = `
-            SELECT staffid FROM staff_ot_bonus
-            WHERE staffid = ? AND year = ? AND month = ?
-          `;
+          const sql = 'CALL sp_UpdateOTBonus(?, ?, ?, ?, ?)';
+          const values = [staffId, year, month, bonus, secretKey];
 
-          connection.query(checkSql, [staffId, year, month], (err, rows) => {
+          connection.query(sql, values, (err, result) => {
             if (err) {
-              console.error('Check error for staffId', staffId, ':', err);
+              console.error('Update/Insert error for staffId', staffId, ':', err);
               return reject(err);
             }
-
-            let sql, values;
-            if (rows.length > 0) {
-              // Record exists - only update bonus
-              sql = `
-                UPDATE staff_ot_bonus
-                SET bonus = ?
-                WHERE staffid = ? AND year = ? AND month = ?
-              `;
-              values = [bonus, staffId, year, month];
-            } else {
-              // Record doesn't exist - insert with ot=0
-              sql = `
-                INSERT INTO staff_ot_bonus (staffid, year, month, ot, bonus, ot_days)
-                VALUES (?, ?, ?, 0, ?, NULL)
-              `;
-              values = [staffId, year, month, bonus];
-            }
-
-            connection.query(sql, values, (err, result) => {
-              if (err) {
-                console.error('Insert/Update error for staffId', staffId, ':', err);
-                return reject(err);
-              }
-              resolve(result);
-            });
+            resolve(result);
           });
         });
       });
