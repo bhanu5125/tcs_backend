@@ -477,7 +477,7 @@ BEGIN
          DATE_FORMAT(j.Expected_Delivery_Date, '%Y-%m-%d') AS expected_delivery_date
   FROM jobs j
   LEFT JOIN clients c ON j.Client_ID = c.Client_ID
-  WHERE j.Status NOT IN ('SUBMITTED', 'JOB CANCELLED')
+  WHERE j.Status IS NULL OR j.Status NOT IN ('SUBMITTED', 'JOB CANCELLED')
   ORDER BY j.Expected_Delivery_Date ASC;
 END$$
 
@@ -655,6 +655,64 @@ BEGIN
   DECLARE vRet INT DEFAULT 0;
   CALL SP_Insert_Update_User(pUsername, pPassword, pUserGroupId, pClientGroup, pCreatedBy, pUpdatedBy, pFlag, vRet);
   SELECT vRet AS result;
+END$$
+
+-- ---------------------------------------------------------------------
+-- Reports — bugfix redefinition of a legacy (pre-existing) procedure
+-- ---------------------------------------------------------------------
+
+-- SP_GetTssNoforReport backs GET /api/jms/reports/tss-jobs (the job dropdown
+-- on the Job Multipliers page). The version living in the DB required INNER
+-- JOINs to job_survey_date and locations, so a job that had been submitted
+-- but didn't yet have survey timings or location rows entered would
+-- silently never appear in the list.
+--
+-- It also filtered on Sent_Date being non-null and in the selected
+-- month/year. That's wrong: SP_UpdateJob (PUT /api/jms/jobs/:jobNo, the
+-- "Update Job" form) sets Sent_Date from whatever the form's Sent Date
+-- field holds, NOT from NOW() — so a job can end up Status='SUBMITTED'
+-- with Sent_Date still NULL if that field was left blank. (Only the
+-- status-only endpoint, SP_UpdateJobStatus, always stamps NOW().)
+--
+-- Fix: gate on Status='SUBMITTED' directly — that's the real "has this
+-- job been submitted" signal. Sent_Date is only used to narrow by
+-- month/year when it happens to be set; a submitted job with no Sent_Date
+-- is included regardless of the month/year filter, since there's no date
+-- to compare it against.
+--
+-- The Node backend only ever calls this with palljobs='Yes' (see the
+-- "Always calls proc with Yes" comment on GET /api/jms/reports/tss-jobs)
+-- and does the already-billed filtering itself in app code to sidestep the
+-- NOT IN + NULL trap in the original "No" branch below.
+DROP PROCEDURE IF EXISTS `SP_GetTssNoforReport`$$
+CREATE PROCEDURE `SP_GetTssNoforReport`(
+  IN pClient_Name VARCHAR(30), IN palljobs VARCHAR(30), IN pmonth INT, IN pyear INT
+)
+BEGIN
+  IF palljobs = 'Yes' THEN
+    SELECT DISTINCT jobs.tss_job_no
+    FROM jobs
+    WHERE jobs.client_id = pClient_Name
+      AND jobs.Status = 'SUBMITTED'
+      AND (
+        jobs.sent_date IS NULL
+        OR (MONTH(jobs.sent_date) = pmonth AND YEAR(jobs.sent_date) = pyear)
+      )
+    ORDER BY jobs.tss_job_no;
+  ELSE
+    SELECT DISTINCT jobs.tss_job_no
+    FROM jobs
+    WHERE jobs.client_id = pClient_Name
+      AND jobs.Status = 'SUBMITTED'
+      AND (
+        jobs.sent_date IS NULL
+        OR (MONTH(jobs.sent_date) = pmonth AND YEAR(jobs.sent_date) = pyear)
+      )
+      AND jobs.tss_job_no NOT IN (
+        SELECT DISTINCT tss_job_no FROM job_location_multiplier WHERE tss_job_no IS NOT NULL
+      )
+    ORDER BY jobs.tss_job_no;
+  END IF;
 END$$
 
 DELIMITER ;
