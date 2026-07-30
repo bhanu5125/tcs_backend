@@ -815,35 +815,83 @@ app.post("/api/generate-token", (req, res) => {
   res.json({ token });
 });
 
+// GET /user/profile
+//
+// This is the session-restore endpoint: the frontend calls it on every page
+// load/refresh and puts the result straight into auth context. It therefore has
+// to return the SAME shape as /api/login, or a refresh silently downgrades the
+// user (role disappears -> admin guards fail closed -> user is trapped on the
+// dashboard with an empty menu).
+//
+// Response is a strict SUPERSET of what prod returned before: userId and
+// username are unchanged, everything else is added. The current production
+// frontend reads only userId/username and passes the object through wholesale,
+// so the extra fields are inert until the new frontend ships.
+//
+// Dual-source, mirroring /api/login: prefer users_JMS, fall back to the legacy
+// `user` table when the JMS procedure is unavailable or has no row.
 app.get("/user/profile", verifyToken, async (req, res) => {
+  const userId = req.userId;
+
+  const respond = (user, groupExtras) => {
+    const role = ROLE_MAP[user.UserGroupId] || 'user';
+    const userData = {
+      userId: user.UserId,
+      username: user.Username,
+      role: role,
+      userGroupId: user.UserGroupId,
+      roleName: user.RoleName,
+      clientIds: user.clientIds ? String(user.clientIds).split(',').map(Number) : [],
+      ...(groupExtras || {}),
+    };
+    return res.status(200).json({ user: userData });
+  };
+
+  // Group-role users also carry their group, used by the JMS/TSS screens
+  const withGroup = (user) => {
+    if (user.UserGroupId !== 5) return respond(user);
+    return db.query("CALL SP_GetUserGroup(?)", [user.UserId], (groupErr, groupCall) => {
+      const rows = groupErr ? [] : (groupCall[0] || []);
+      if (rows.length === 0) return respond(user);
+      return respond(user, {
+        groupId: rows[0].group_id,
+        groupName: rows[0].group_name,
+        isLeader: rows[0].is_leader === 1,
+      });
+    });
+  };
+
+  const legacyProfile = (why) => {
+    console.warn('[profile-fallback] %s (userId=%s)', why, userId);
+    db.query(
+      "SELECT UserId, Username, UGId AS UserGroupId, " +
+      "  (SELECT UserGroup FROM usergroup g WHERE g.UGId = u.UGId) AS RoleName, " +
+      "  NULL AS clientIds " +
+      "FROM user u WHERE UserId = ?",
+      [userId],
+      (err, results) => {
+        if (err) {
+          console.error("Error fetching user profile (legacy):", err.message);
+          return res.status(500).json({ message: "Server error" });
+        }
+        if (!results || results.length === 0) {
+          return res.status(404).json({ message: "User not found" });
+        }
+        return withGroup(results[0]);
+      }
+    );
+  };
+
   try {
-    const userId = req.userId; // Get the user ID from the request object
-
-    // Fetch user data from the database
-    const query = "SELECT * FROM user WHERE UserId = ?";
-    db.query(query, [userId], (err, results) => {
-      if (err) {
-        console.error("Database query error:", err);
-        return res.status(500).json({ message: "Server error" });
-      }
-
-      if (results.length === 0) {
-        return res.status(404).json({ message: "User not found" });
-      }
-
-      const user = results[0];
-
-      // Return user data (excluding sensitive information like password)
-      const userData = {
-        userId: user.UserId,
-        username: user.Username,
-      };
-
-      res.status(200).json({ user: userData });
+    db.query("CALL sp_GetUserProfileJMS(?)", [userId], (err, callResults) => {
+      if (err) return legacyProfile('sp_GetUserProfileJMS unavailable: ' + err.code);
+      const rows = (callResults && callResults[0]) || [];
+      if (rows.length === 0) return legacyProfile('no users_JMS row');
+      return withGroup(rows[0]);
     });
   } catch (error) {
     console.error("Error fetching user profile:", error);
-    res.status(500).json({ message: "Server error" });
+    return res.status(500).json({ message: "Server error" });
   }
 });
 
