@@ -6,6 +6,12 @@ const jwt = require("jsonwebtoken");
 const bcrypt = require("bcryptjs");
 const app = express();
 const PORT = 9000;
+// Required because this app runs behind a reverse proxy. Without it req.ip is
+// the proxy's address for EVERY request, which would make the login rate
+// limiter below count all users into a single bucket and lock everyone out
+// after 10 failed attempts from anyone. If this app is ever served directly
+// (no proxy), set this to false instead.
+app.set('trust proxy', 1);
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ limit: "10mb", extended: true }));
 const ExcelJS = require('exceljs');
@@ -13,35 +19,106 @@ const JWT_SECRET = "your-secret-key";
 app.use(cors({
   origin: ['http://localhost:5174', 'http://localhost:5173', 'https://tcs.trafficcounting.com'],
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-secret-key'],
   credentials: true
 }));
 
-
-// List of tables
-const tables = [
-  "attendance", "bankdetails", "department", "nlog", "salary", "salary_bk",
-  "salary_old", "salarytest", "salcals", "smsenc", "staff", "staffdates",
-  "tblsource", "tblsourcebk", "testenc", "updatedattendancerecords",
-  "updatedsalrecords", "user", "usergroup"
-];
-
-// Dynamic Route for All Tables
-app.get("/get/:table", (req, res) => {
-  const table = req.params.table;
-
-  if (!tables.includes(table)) {
-    return res.status(400).json({ error: "Invalid table name" });
-  }
-
-  const query = `SELECT * FROM ??`;
-  db.query(query, [table], (err, results) => {
-    if (err) {
-      return res.status(500).json({ error: err.message });
-    }
-    res.json(results);
-  });
+// =====================================================================
+// Security headers, role constants and helpers (ported from the dev branch).
+// Everything below is additive - it is only consumed by verifyToken and by
+// the new /api/jms/* and /api/tss/* routes at the bottom of this file.
+// =====================================================================
+// Baseline security headers (helmet-equivalent, no extra dependency).
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  next();
 });
+
+// =====================================================
+// Role Constants (mirrored from HTPL UserBiz.cs)
+// =====================================================
+const ROLES = {
+  ADMIN: { id: 1, key: 'admin', label: 'ADMIN' },
+  HTPL_ADMIN: { id: 2, key: 'htpl_admin', label: 'HTPL ADMIN' },
+  HTPL_USER: { id: 3, key: 'htpl_user', label: 'HTPL USER' },
+  CLIENT: { id: 4, key: 'client', label: 'CLIENT' },
+  GROUP: { id: 5, key: 'group', label: 'GROUP' },
+};
+
+const ROLE_MAP = {
+  1: 'admin',
+  2: 'htpl_admin',
+  3: 'htpl_user',
+  4: 'client',
+  5: 'group',
+};
+
+// Role-based access middleware
+const requireRole = (...allowedRoles) => {
+  return (req, res, next) => {
+    if (!req.userRole || !allowedRoles.includes(req.userRole)) {
+      return res.status(403).json({ message: "Insufficient permissions" });
+    }
+    next();
+  };
+};
+
+
+// =====================================================
+// Security helpers & middleware
+// =====================================================
+// NOTE: the generic "/get/:table" route was removed — it exposed every table
+// (users, salaries, bank details, encryption keys) to any caller. All data
+// access now goes through specific, authenticated, stored-procedure routes.
+
+// Role groupings for requireRole(...)
+const ROLES_STAFF = ['admin', 'htpl_admin', 'htpl_user'];        // staff add/update
+const ROLES_PAYROLL = ['admin'];                                 // salary / payroll
+const ROLES_ATTENDANCE_WRITE = ['admin', 'htpl_user', 'group'];  // edit attendance
+const ROLES_JOB_WRITE = ['admin', 'htpl_admin', 'htpl_user'];    // job mutations
+
+// Generic DB error responder: log full detail on the server, return a generic
+// message to the client (no schema / stored-procedure details leaked).
+const dbError = (res, err, context) => {
+  if (context) console.error(context, err && err.message ? err.message : err);
+  return res.status(500).json({ error: 'A server error occurred. Please try again.' });
+};
+
+// Simple in-memory fixed-window rate limiter (per IP + key prefix).
+const rateBuckets = new Map();
+const rateLimit = ({ windowMs, max, keyPrefix }) => (req, res, next) => {
+  const ip = req.ip || req.connection?.remoteAddress || 'unknown';
+  const key = `${keyPrefix}:${ip}`;
+  const now = Date.now();
+  const rec = rateBuckets.get(key);
+  if (!rec || now > rec.reset) {
+    rateBuckets.set(key, { count: 1, reset: now + windowMs });
+    return next();
+  }
+  rec.count += 1;
+  if (rec.count > max) {
+    res.setHeader('Retry-After', String(Math.ceil((rec.reset - now) / 1000)));
+    return res.status(429).json({ message: 'Too many attempts. Please try again later.' });
+  }
+  next();
+};
+const loginRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, max: 10, keyPrefix: 'login' });
+
+// For client-role users, force the requested clientId to one they own.
+// Returns the effective clientId string, or null if the request is not allowed.
+const scopeClientId = (req, requestedClientId) => {
+  if (req.userRole !== 'client') return String(requestedClientId ?? '0');
+  const owned = (req.clientIds || []).map(String);
+  const requested = requestedClientId != null ? String(requestedClientId) : '';
+  if (!requested || requested === '0') {
+    return owned.length > 0 ? owned[0] : null;
+  }
+  return owned.includes(requested) ? requested : null;
+};
+
 
 // Get Staff Data with Department Mapping
 app.get("/api/getstaff", (req, res) => {
@@ -510,68 +587,162 @@ app.get("/api/get-salary-calc", (req, res) => {
   });
 });
 
-const verifyToken = (req, res, next) => {
+// Declared as a hoisted function (not const) so route blocks placed earlier in
+// the file can reference it without a temporal-dead-zone ReferenceError at startup.
+//
+// Unchanged for existing routes: req.userId is still set exactly as before.
+// The extra req.* fields are additive and only read by the new /api/jms/* and
+// /api/tss/* routes.
+function verifyToken(req, res, next) {
   const token = req.headers["authorization"]?.split(" ")[1];
 
   if (!token) {
     return res.status(403).json({ message: "No token provided" });
   }
 
-  jwt.verify(token, "your-secret-key", (err, decoded) => {
+  jwt.verify(token, JWT_SECRET, (err, decoded) => {
     if (err) {
       return res.status(401).json({ message: "Unauthorized" });
     }
 
     req.userId = decoded.userId;
+    req.userRole = decoded.role;
+    req.userGroupId = decoded.userGroupId;
+    req.userSource = decoded.userSource;
+    req.clientIds = decoded.clientIds || [];
     next();
   });
-};
+}
 
 
-app.post("/api/login", async (req, res) => {
+// POST /api/login
+//
+// Ported from the dev branch so the token carries the role claims that every
+// /api/jms/* and /api/tss/* route needs. Two deliberate differences from dev:
+//
+//   1. DUAL SOURCE. dev reads users_JMS only. Prod's accounts live in `user`,
+//      so this tries users_JMS first and falls back to `user` when the
+//      procedure errors (DB migration not applied yet) or returns no row.
+//      Nobody can be locked out, and the backend is safe to deploy either
+//      before or after the database migration.
+//
+//   2. JWT_SECRET is prod's existing value, so tokens issued before this
+//      deploy stay valid and nobody is logged out.
+//
+// Response shape is a SUPERSET of what prod returned before - authToken and
+// user.{userId,username} are unchanged, everything else is added. The current
+// production frontend passes response.data.user through wholesale, so the
+// extra fields are inert until the new frontend ships.
+app.post("/api/login", loginRateLimit, async (req, res) => {
   const { username, password } = req.body;
 
-  try {
-    const query = "SELECT * FROM user WHERE Username = ?";
-    db.query(query, [username], async (err, results) => {
-      if (err) {
-        console.error("Database query error:", err);
-        return res.status(500).json({ message: "Server error" });
+  if (!username || !password) {
+    return res.status(400).json({ message: "Username and password are required" });
+  }
+
+  const invalid = () => res.status(400).json({ message: "Invalid username or password" });
+
+  const finish = async (user, source) => {
+    try {
+      // A row with a NULL/empty password can never authenticate. Guarded so it
+      // returns "invalid credentials" rather than throwing on .startsWith().
+      if (!user.Password) return invalid();
+
+      // Support both bcrypt (current) and legacy SHA1 (ported HTPL accounts)
+      let isMatch = false;
+      if (user.Password.startsWith('$2a$') || user.Password.startsWith('$2b$') || user.Password.startsWith('$2y$')) {
+        isMatch = await bcrypt.compare(password, user.Password);
+      } else {
+        const crypto = require('crypto');
+        const sha1Hash = crypto.createHash('sha1').update(password).digest('hex').toUpperCase();
+        isMatch = sha1Hash === String(user.Password).toUpperCase();
       }
 
-      if (results.length === 0) {
-        return res.status(400).json({ message: "Invalid username or password" });
+      if (!isMatch) return invalid();
+
+      const role = ROLE_MAP[user.UserGroupId] || 'user';
+      const clientIds = user.clientIds ? String(user.clientIds).split(',').map(Number) : [];
+
+      const token = jwt.sign(
+        {
+          userId: user.UserId,
+          role: role,
+          userGroupId: user.UserGroupId,
+          clientIds: clientIds,
+          userSource: source,
+        },
+        JWT_SECRET,
+        { expiresIn: "8h" }
+      );
+
+      // Update last login against whichever table the account came from
+      if (source === 'jms') {
+        db.query("CALL sp_UpdateLastLoginJMS(?)", [user.UserId], (e) => {
+          if (e) console.error("Error updating LastLoginDate (JMS):", e.message);
+        });
+      } else {
+        db.query("UPDATE user SET LastLoginDate = NOW(6) WHERE UserId = ?", [user.UserId], (e) => {
+          if (e) console.error("Error updating LastLoginDate (legacy):", e.message);
+        });
       }
 
-      const user = results[0];
-
-      const isMatch = await bcrypt.compare(password, user.Password);
-      if (!isMatch) {
-        return res.status(400).json({ message: "Invalid username or password" });
-      }
-
-      const token = jwt.sign({ userId: user.UserId }, "your-secret-key", {
-        expiresIn: "1h",
-      });
-
-      const updateQuery = "UPDATE user SET LastLoginDate = NOW(6) WHERE UserId = ?";
-      db.query(updateQuery, [user.UserId], (updateErr) => {
-        if (updateErr) {
-          console.error("Error updating LastLoginDate:", updateErr);
-          // Don't block login, just log the error
-        }
-      });
       const userData = {
         userId: user.UserId,
         username: user.Username,
+        role: role,
+        userGroupId: user.UserGroupId,
+        roleName: user.RoleName,
+        clientIds: clientIds,
       };
 
-      res.status(200).json({ authToken: token, user: userData });
-    });
-  } catch (error) {
-    console.error("Login error:", error);
-    res.status(500).json({ message: "Server error" });
-  }
+      // Group-role users also carry their group, used by the JMS/TSS screens
+      if (user.UserGroupId === 5) {
+        return db.query("CALL SP_GetUserGroup(?)", [user.UserId], (groupErr, groupCall) => {
+          const groupResults = groupErr ? [] : (groupCall[0] || []);
+          if (groupResults.length > 0) {
+            userData.groupId = groupResults[0].group_id;
+            userData.groupName = groupResults[0].group_name;
+            userData.isLeader = groupResults[0].is_leader === 1;
+          }
+          res.status(200).json({ authToken: token, user: userData });
+        });
+      }
+
+      return res.status(200).json({ authToken: token, user: userData });
+    } catch (e) {
+      console.error("Login error:", e);
+      return res.status(500).json({ message: "Server error" });
+    }
+  };
+
+  // Fallback path: the account exists only in the legacy `user` table, or the
+  // JMS identity tables are not present yet. Logged so the frequency is visible;
+  // it should trend to zero once users_JMS is seeded.
+  const legacyLogin = (why) => {
+    console.warn('[login-fallback] %s (username=%s)', why, username);
+    db.query(
+      "SELECT UserId, Username, Password, UGId AS UserGroupId, " +
+      "  (SELECT UserGroup FROM usergroup g WHERE g.UGId = u.UGId) AS RoleName, " +
+      "  NULL AS clientIds " +
+      "FROM user u WHERE Username = ?",
+      [username],
+      (fbErr, fbRows) => {
+        if (fbErr) {
+          console.error("Login error (legacy lookup):", fbErr.message);
+          return res.status(500).json({ message: "Server error" });
+        }
+        if (!fbRows || fbRows.length === 0) return invalid();
+        return finish(fbRows[0], 'user');
+      }
+    );
+  };
+
+  db.query("CALL sp_GetUserForLogin(?)", [username], (err, callResults) => {
+    if (err) return legacyLogin('sp_GetUserForLogin unavailable: ' + err.code);
+    const rows = (callResults && callResults[0]) || [];
+    if (rows.length === 0) return legacyLogin('no users_JMS row');
+    return finish(rows[0], 'jms');
+  });
 });
 
 // Get all user groups
@@ -1561,6 +1732,1530 @@ app.post('/api/verify-secret', (req, res) => {
     res.json(result[0][0].SuperKey);
     //console.log(result[0][0].SuperKey);
 });
+});
+
+
+// =====================================================================
+// JMS / TSS API  -  71 new routes ported from the dev branch.
+// Purely additive: no path here collides with any pre-existing prod route.
+// =====================================================================
+
+// =====================================================
+// JMS (Job Management System) API Endpoints
+// =====================================================
+
+// ----- CLIENTS -----
+// Get all clients
+app.get('/api/jms/clients', verifyToken, (req, res) => {
+  db.query("CALL SP_GetClients()", (err, results) => {
+    if (err) {
+      console.error('Error fetching clients:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0]);
+  });
+});
+
+// ----- JOB TYPES -----
+// Get all job types
+app.get('/api/jms/job-types', verifyToken, (req, res) => {
+  db.query("CALL SP_GetJob_Types()", (err, results) => {
+    if (err) {
+      console.error('Error fetching job types:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0]);
+  });
+});
+
+// ----- JOB CLASSIFICATIONS -----
+// Get all job classifications
+app.get('/api/jms/classifications', verifyToken, (req, res) => {
+  db.query("CALL SP_GetClassifications()", (err, results) => {
+    if (err) {
+      console.error('Error fetching classifications:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0]);
+  });
+});
+
+// ----- JOB STATUS -----
+// Get all job statuses
+app.get('/api/jms/job-status', verifyToken, (req, res) => {
+  db.query("CALL SP_GetJobStatusType()", (err, results) => {
+    if (err) {
+      console.error('Error fetching job status:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    const statuses = results[0] || [];
+    res.json(statuses);
+  });
+});
+
+// Returns ALL job numbers for a specific client, ordered by job number.
+// The Update Job dropdown virtualizes rendering, so returning the full list (even ~5000) is safe.
+app.get('/api/jms/client-jobs', verifyToken, (req, res) => {
+  const { clientId } = req.query;
+  if (!clientId) return res.json([]);
+  db.query(
+    'SELECT TSS_Job_No FROM jobs WHERE Client_ID = ? ORDER BY TSS_Job_No',
+    [clientId],
+    (err, results) => {
+      if (err) return dbError(res, err, 'GET /api/jms/client-jobs');
+      res.json(results);
+    },
+  );
+});
+
+// ----- IC TYPES / LOCATION TYPES -----
+// Get all IC/location types
+app.get('/api/jms/ic-types', verifyToken, (req, res) => {
+  db.query("CALL SP_GetLocationType()", (err, results) => {
+    if (err) {
+      console.error('Error fetching IC types:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0]);
+  });
+});
+
+// ----- JOBS -----
+// Get jobs list with filters
+app.get('/api/jms/jobs', verifyToken, (req, res) => {
+  let { clientId, month, year } = req.query;
+  
+  // Ensure we have primitive values, not objects
+  // Handle case where frontend sends object as string like "[object Object]" or serialized JSON
+  if (typeof clientId === 'object' || (typeof clientId === 'string' && clientId.includes('{'))) {
+    try {
+      const parsed = typeof clientId === 'string' ? JSON.parse(clientId) : clientId;
+      clientId = parsed.value || '0';
+    } catch { clientId = '0'; }
+  }
+  if (typeof month === 'object' || (typeof month === 'string' && month.includes('{'))) {
+    try {
+      const parsed = typeof month === 'string' ? JSON.parse(month) : month;
+      month = parsed.value || 0;
+    } catch { month = 0; }
+  }
+  if (typeof year === 'object' || (typeof year === 'string' && year.includes('{'))) {
+    try {
+      const parsed = typeof year === 'string' ? JSON.parse(year) : year;
+      year = parsed.value || new Date().getFullYear();
+    } catch { year = new Date().getFullYear(); }
+  }
+  
+  let pClientId = String(clientId || '0');
+  // Enforce client isolation: a client user may only read their own clientIds.
+  if (req.userRole === 'client') {
+    const scoped = scopeClientId(req, pClientId);
+    if (scoped === null) return res.status(403).json({ error: 'Forbidden: client not allowed for this clientId' });
+    pClientId = scoped;
+  }
+  const parsedMonth = Number.parseInt(month, 10);
+  const parsedYear = Number.parseInt(year, 10);
+  const pMonth = Number.isNaN(parsedMonth) ? 0 : parsedMonth;
+  const pYear = Number.isNaN(parsedYear) ? new Date().getFullYear() : parsedYear;
+
+  db.query("CALL SP_GetJobs(?, ?, ?)", [pClientId, pMonth, pYear], (err, results) => {
+    if (err) {
+      console.error('Error fetching jobs:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    const jobs = results[0] || [];
+    
+    // Merge priority info from job_priority table
+    if (jobs.length === 0) return res.json(jobs);
+    
+    const jobNos = jobs.map(j => j.TSS_Job_No || j.tss_job_no).filter(Boolean);
+    if (jobNos.length === 0) return res.json(jobs);
+    
+    db.query(
+      "CALL sp_GetJobPrioritiesByCsv(?)",
+      [jobNos.join(',')],
+      (err2, priorityCall) => {
+        if (err2) {
+          // If job_priority lookup fails, return jobs without priority info
+          console.error('Error fetching priority info for jobs:', err2.message);
+          return res.json(jobs);
+        }
+        const priorityResults = priorityCall[0] || [];
+        // Build a map of jobNo -> priority
+        const priorityMap = {};
+        (priorityResults || []).forEach(p => {
+          priorityMap[p.TSS_Job_No] = p.Priority;
+        });
+        // Merge priority into jobs
+        const mergedJobs = jobs.map(job => ({
+          ...job,
+          priority: priorityMap[job.TSS_Job_No || job.tss_job_no] || 0
+        }));
+        res.json(mergedJobs);
+      }
+    );
+  });
+});
+
+// Validate if job number exists
+app.get('/api/jms/jobs/validate/:jobNo', verifyToken, (req, res) => {
+  const { jobNo } = req.params;
+
+  db.query("CALL SP_ValidateJob(?)", [jobNo], (err, results) => {
+    if (err) {
+      console.error('Error validating job:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    const count = results[0][0]['count(*)'] || results[0][0].tss_job_no;
+    res.json({ exists: count > 0 });
+  });
+});
+
+// Get single job details
+app.get('/api/jms/jobs/:jobNo', verifyToken, (req, res) => {
+  const { jobNo } = req.params;
+
+  db.query("CALL SP_GetJobinfo(?)", [jobNo], (err, results) => {
+    if (err) {
+      console.error('Error fetching job info:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+
+    // mysql2 parses DATETIME into a JS Date using the server's local TZ; res.json would then
+    // serialize it to a UTC ISO string and shift the wall-clock (e.g. 10:00 -> 17:00 on a UTC-7
+    // server). Re-emit the literal stored wall-clock using local getters, which reverse mysql2's
+    // local parse — so the time is correct regardless of the server's timezone.
+    const toWallClock = (v) => {
+      if (!(v instanceof Date)) return v;
+      const p = (n) => String(n).padStart(2, '0');
+      return `${v.getFullYear()}-${p(v.getMonth() + 1)}-${p(v.getDate())} ` +
+             `${p(v.getHours())}:${p(v.getMinutes())}:${p(v.getSeconds())}`;
+    };
+    const surveyDates = (results[1] || []).map((s) => {
+      const start = toWallClock(s.Survey_Start_Time ?? s.survey_start_time);
+      const end = toWallClock(s.Survey_End_Time ?? s.survey_end_time);
+      return {
+        ...s,
+        Survey_Start_Time: start,
+        survey_start_time: start,
+        Survey_End_Time: end,
+        survey_end_time: end,
+      };
+    });
+
+    // SP_GetJobinfo returns: job info, survey dates, locations
+    res.json({
+      job: results[0] ? results[0][0] : null,
+      surveyDates,
+      locations: results[2] || []
+    });
+  });
+});
+
+
+// Add new job (requires JOBS_ADD permission: admin, htpl_admin, htpl_user)
+app.post('/api/jms/jobs', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user'), (req, res) => {
+  const { 
+    tssJobNo, clientId, jobName, jobType, totalLocations, 
+    classification, expectedDeliveryDate, createdBy 
+  } = req.body;
+
+  if (!tssJobNo || !clientId) {
+    return res.status(400).json({ error: 'Job number and client ID are required' });
+  }
+
+  const formattedDate = expectedDeliveryDate ? formatDateForMySQL(expectedDeliveryDate) : null;
+
+  db.query(
+    "CALL SP_AddJob(?, ?, ?, ?, ?, ?, ?, ?)",
+    [tssJobNo, clientId, jobName, jobType, totalLocations || 0, classification, formattedDate, createdBy],
+    (err, results) => {
+      if (err) {
+        console.error('Error adding job:', err);
+        return res.status(500).json({ error: 'Database error', details: err.message });
+      }
+      res.json({ success: true, message: 'Job added successfully', jobNo: tssJobNo });
+    }
+  );
+});
+
+// Update job
+app.put('/api/jms/jobs/:jobNo', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user'), (req, res) => {
+  const { jobNo } = req.params;
+  const { 
+    clientId, jobName, jobType, totalLocations, classification, 
+    expectedDeliveryDate, sentDate, updatedBy, status 
+  } = req.body;
+
+  const formattedExpectedDate = expectedDeliveryDate ? formatDateForMySQL(expectedDeliveryDate) : null;
+  const formattedSentDate = sentDate ? formatDateForMySQL(sentDate) : null;
+
+  db.query(
+    "CALL SP_UpdateJob(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    [jobNo, clientId, jobName, jobType, totalLocations, classification, formattedExpectedDate, formattedSentDate, updatedBy, status],
+    (err, results) => {
+      if (err) {
+        console.error('Error updating job:', err);
+        return res.status(500).json({ error: 'Database error', details: err.message });
+      }
+      res.json({ success: true, message: 'Job updated successfully' });
+    }
+  );
+});
+
+// Update client job number (TSS_Job_No) across all linked JMS tables
+app.put('/api/jms/jobs/:jobNo/job-no', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user'), (req, res) => {
+  const { jobNo } = req.params;
+  const { newJobNo } = req.body;
+
+  const oldJobNo = String(jobNo || '').trim();
+  const nextJobNo = String(newJobNo || '').trim();
+
+  if (!oldJobNo || !nextJobNo) {
+    return res.status(400).json({ error: 'Current and new job number are required' });
+  }
+
+  if (oldJobNo === nextJobNo) {
+    return res.json({ success: true, message: 'Job number unchanged', jobNo: oldJobNo });
+  }
+
+  db.query("CALL sp_CheckJobNoExists(?)", [nextJobNo], (checkErr, checkCall) => {
+    if (checkErr) return dbError(res, checkErr, 'PUT /api/jms/jobs/:jobNo/job-no (check)');
+
+    const total = checkCall?.[0]?.[0]?.total || 0;
+    if (total > 0) {
+      return res.status(400).json({ error: 'Job number already exists' });
+    }
+
+    // sp_RenameJobNoCascade renames jobs, locations, job_survey_date,
+    // job_location_multiplier and job_priority atomically in one transaction.
+    db.query("CALL sp_RenameJobNoCascade(?, ?)", [oldJobNo, nextJobNo], (renameErr) => {
+      if (renameErr) return dbError(res, renameErr, 'PUT /api/jms/jobs/:jobNo/job-no (rename)');
+      res.json({ success: true, message: 'Client job number updated successfully', jobNo: nextJobNo });
+    });
+  });
+});
+
+// Update job status only
+app.put('/api/jms/jobs/:jobNo/status', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user'), (req, res) => {
+  const { jobNo } = req.params;
+  const { status, updatedBy } = req.body;
+
+  db.query(
+    "CALL SP_UpdateJobStatus(?, ?, ?)",
+    [jobNo, status, updatedBy],
+    (err, results) => {
+      if (err) {
+        console.error('Error updating job status:', err);
+        return res.status(500).json({ error: 'Database error', details: err.message });
+      }
+      res.json({ success: true, message: 'Job status updated successfully' });
+    }
+  );
+});
+
+// Set/unset job priority
+app.post('/api/jms/jobs/:jobNo/priority', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user'), (req, res) => {
+  const { jobNo } = req.params;
+  const { clientId, jobName, jobType, totalLocations, priority } = req.body;
+
+  db.query(
+    "CALL SP_AddPriorityJob(?, ?, ?, ?, ?, ?)",
+    [jobNo, clientId, jobName, jobType, totalLocations, priority || 0],
+    (err, results) => {
+      if (err) {
+        console.error('Error setting job priority:', err);
+        return res.status(500).json({ error: 'Database error', details: err.message });
+      }
+      res.json({ success: true, message: priority ? 'Job marked as priority' : 'Priority removed from job' });
+    }
+  );
+});
+
+// Delete job
+app.delete('/api/jms/jobs/:jobNo', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user'), (req, res) => {
+  const { jobNo } = req.params;
+
+  db.query("CALL SP_DeleteJobs(?)", [jobNo], (err, results) => {
+    if (err) {
+      console.error('Error deleting job:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json({ success: true, message: 'Job deleted successfully' });
+  });
+});
+
+// ----- JOB SURVEY DATES -----
+// Add job survey date
+app.post('/api/jms/jobs/:jobNo/survey-dates', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user'), (req, res) => {
+  const { jobNo } = req.params;
+  const { surveyStartTime, surveyEndTime, surveyPeriodNo } = req.body;
+
+  db.query(
+    "CALL SP_AddJob_Survey_Date(?, ?, ?, ?)",
+    [jobNo, surveyStartTime, surveyEndTime, surveyPeriodNo || 1],
+    (err, results) => {
+      if (err) {
+        console.error('Error adding survey date:', err);
+        return res.status(500).json({ error: 'Database error', details: err.message });
+      }
+      res.json({ success: true, message: 'Survey date added successfully' });
+    }
+  );
+});
+
+// Update job survey date
+app.put('/api/jms/jobs/:jobNo/survey-dates', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user'), (req, res) => {
+  const { jobNo } = req.params;
+  const { surveyStartTime, surveyEndTime, surveyPeriodNo } = req.body;
+
+  db.query(
+    "CALL SP_UpdateJob_Survey_Date(?, ?, ?, ?)",
+    [jobNo, surveyStartTime, surveyEndTime, surveyPeriodNo || 1],
+    (err, results) => {
+      if (err) {
+        console.error('Error updating survey date:', err);
+        return res.status(500).json({ error: 'Database error', details: err.message });
+      }
+      res.json({ success: true, message: 'Survey date updated successfully' });
+    }
+  );
+});
+
+// ----- LOCATIONS -----
+// Add location to job
+app.post('/api/jms/jobs/:jobNo/locations', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user'), (req, res) => {
+  const { jobNo } = req.params;
+  const { locationId, locationName, icType, actualMultiplier } = req.body;
+
+  db.query(
+    "CALL SP_AddLocation(?, ?, ?, ?, ?)",
+    [jobNo, locationId, locationName, icType, actualMultiplier || 0],
+    (err, results) => {
+      if (err) {
+        console.error('Error adding location:', err);
+        return res.status(500).json({ error: 'Database error', details: err.message });
+      }
+      const totalLocations = results[0] ? results[0][0]?.total_locations : 0;
+      res.json({ success: true, message: 'Location added successfully', totalLocations });
+    }
+  );
+});
+
+// Delete location from job
+app.delete('/api/jms/jobs/:jobNo/locations/:locationId', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user'), (req, res) => {
+  const { jobNo, locationId } = req.params;
+
+  db.query(
+    "CALL SP_DeleteLocation(?, ?)",
+    [jobNo, locationId],
+    (err, results) => {
+      if (err) {
+        console.error('Error deleting location:', err);
+        return res.status(500).json({ error: 'Database error', details: err.message });
+      }
+      const totalLocations = results[0] ? results[0][0]?.total_locations : 0;
+      res.json({ success: true, message: 'Location deleted successfully', totalLocations });
+    }
+  );
+});
+
+// ----- MULTIPLIERS -----
+// Get multipliers for a job
+app.get('/api/jms/jobs/:jobNo/multipliers', verifyToken, (req, res) => {
+  const { jobNo } = req.params;
+
+  db.query("CALL SP_GetMultiplier(?)", [jobNo], (err, results) => {
+    if (err) {
+      console.error('Error fetching multipliers:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0]);
+  });
+});
+
+// Update job location multiplier
+app.put('/api/jms/jobs/:jobNo/multipliers', verifyToken, requireRole('admin', 'htpl_admin'), (req, res) => {
+  const { jobNo } = req.params;
+  const { locationId, actualMultiplier, surveyPeriodNo } = req.body;
+
+  db.query(
+    "CALL SP_UpdateJobLocMultiplier(?, ?, ?, ?)",
+    [jobNo, locationId, actualMultiplier, surveyPeriodNo ?? 0],
+    (err, results) => {
+      if (err) {
+        console.error('Error updating multiplier:', err);
+        return res.status(500).json({ error: 'Database error', details: err.message });
+      }
+      res.json({ success: true, message: 'Multiplier updated successfully' });
+    }
+  );
+});
+
+// ----- JOB COMMENTS -----
+// Get comments for a job
+app.get('/api/jms/jobs/:jobNo/comments', verifyToken, (req, res) => {
+  const { jobNo } = req.params;
+
+  db.query("CALL SP_GetCommentsByJob(?)", [jobNo], (err, results) => {
+    if (err) {
+      console.error('Error fetching comments:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0]);
+  });
+});
+
+// Get latest comments (for dashboard)
+app.get('/api/jms/comments/latest', verifyToken, (req, res) => {
+  db.query("CALL SP_GetLatestCommentsByJob()", (err, results) => {
+    if (err) {
+      console.error('Error fetching latest comments:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0]);
+  });
+});
+
+// Alias route for comments (used by Dashboard)
+app.get('/api/jms/comments/:jobNo', verifyToken, (req, res) => {
+  const { jobNo } = req.params;
+
+  db.query("CALL SP_GetCommentsByJob(?)", [jobNo], (err, results) => {
+    if (err) {
+      console.error('Error fetching comments:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0]);
+  });
+});
+
+// Add comment to job (POST /api/jms/comments used by Dashboard)
+app.post('/api/jms/comments', verifyToken, (req, res) => {
+  const { jobNo, username, comment } = req.body;
+
+  if (!comment || !jobNo) {
+    return res.status(400).json({ error: 'JobNo and Comment are required' });
+  }
+
+  // SP_AddCommenttoJob expects: (pUsername, pComment, pJobNo)
+  // After adding, fetch updated comments
+  db.query(
+    "CALL SP_AddCommenttoJob(?, ?, ?)",
+    [username || 'Admin', comment, jobNo],
+    (err) => {
+      if (err) {
+        console.error('Error adding comment:', err);
+        return res.status(500).json({ error: 'Database error', details: err.message });
+      }
+      // Return updated comments list (matching HTPL InsertMethod behavior)
+      db.query("CALL SP_GetCommentsByJob(?)", [jobNo], (err2, results) => {
+        if (err2) {
+          return res.status(500).json({ error: 'Database error', details: err2.message });
+        }
+        res.json(results[0]);
+      });
+    }
+  );
+});
+
+// Add comment to job
+app.post('/api/jms/jobs/:jobNo/comments', verifyToken, (req, res) => {
+  const { jobNo } = req.params;
+  const { username, comment } = req.body;
+
+  if (!comment) {
+    return res.status(400).json({ error: 'Comment is required' });
+  }
+
+  // SP_AddCommenttoJob expects: (pUsername, pComment, pJobNo)
+  db.query(
+    "CALL SP_AddCommenttoJob(?, ?, ?)",
+    [username || 'Admin', comment, jobNo],
+    (err, results) => {
+      if (err) {
+        console.error('Error adding comment:', err);
+        return res.status(500).json({ error: 'Database error', details: err.message });
+      }
+      res.json({ success: true, message: 'Comment added successfully' });
+    }
+  );
+});
+
+
+// ----- HOLIDAYS -----
+// Get all holidays
+app.get('/api/jms/holidays', verifyToken, (req, res) => {
+  db.query("CALL SP_GetHolidays()", (err, results) => {
+    if (err) {
+      console.error('Error fetching holidays:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0]);
+  });
+});
+
+// Add holiday
+app.post('/api/jms/holidays', verifyToken, requireRole('admin'), (req, res) => {
+  const { hDate, holiday } = req.body;
+
+  if (!hDate || !holiday) {
+    return res.status(400).json({ error: 'Date and holiday name are required' });
+  }
+
+  const formattedDate = formatDateForMySQL(hDate);
+
+  db.query(
+    "CALL sp_InsertHolidayReturning(?, ?)",
+    [formattedDate, holiday],
+    (err, results) => {
+      if (err) return dbError(res, err, 'POST /api/jms/holidays');
+      const holidayId = results[0] ? results[0][0]?.holidayId : null;
+      res.json({ success: true, message: 'Holiday added successfully', holidayId });
+    }
+  );
+});
+
+// Delete holiday
+app.delete('/api/jms/holidays/:hId', verifyToken, requireRole('admin'), (req, res) => {
+  const { hId } = req.params;
+
+  db.query("CALL SP_DeleteHoliday(?)", [parseInt(hId)], (err, results) => {
+    if (err) {
+      console.error('Error deleting holiday:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json({ success: true, message: 'Holiday deleted successfully' });
+  });
+});
+
+// ----- JMS USERS -----
+// Get all JMS users
+app.get('/api/jms/users', verifyToken, requireRole('admin'), (req, res) => {
+  db.query("CALL SP_GetUsers_JMS()", (err, results) => {
+    if (err) {
+      console.error('Error fetching JMS users:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0]);
+  });
+});
+
+// Get non-admin JMS users
+app.get('/api/jms/users/non-admin', verifyToken, requireRole('admin'), (req, res) => {
+  db.query("CALL SP_getUsersNotAdmin()", (err, results) => {
+    if (err) {
+      console.error('Error fetching non-admin users:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0]);
+  });
+});
+
+// Get user groups
+app.get('/api/jms/user-groups', verifyToken, (req, res) => {
+  const { excludeAdmin } = req.query;
+  const groupVal = excludeAdmin === 'true' ? 1 : 0;
+
+  db.query("CALL sp_GetUserGroupsJMS(?)", [groupVal], (callErr, callResults) => {
+    if (!callErr) {
+      return res.json((callResults && callResults[0]) || []);
+    }
+
+    // Backward-compatible fallback for older schemas using legacy SP/table names.
+    console.warn('sp_GetUserGroupsJMS failed, falling back to sp_getusergroup:', callErr.message);
+    db.query("CALL sp_getusergroup(?)", [groupVal], (err, results) => {
+      if (err) return dbError(res, err, 'GET /api/jms/user-groups');
+      res.json(results[0] || []);
+    });
+  });
+});
+
+// Check username availability
+app.get('/api/jms/users/check/:username', verifyToken, requireRole('admin'), (req, res) => {
+  const { username } = req.params;
+
+  db.query("CALL SP_Check_UserName(?)", [username], (err, results) => {
+    if (err) {
+      console.error('Error checking username:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    const exists = results[0] && results[0].length > 0;
+    res.json({ exists, user: exists ? results[0][0] : null });
+  });
+});
+
+// Add new JMS user
+app.post('/api/jms/users', verifyToken, requireRole('admin'), (req, res) => {
+  const { username, password, userGroupId, clientGroup, createdBy, updatedBy } = req.body;
+
+  if (!username || !password) {
+    return res.status(400).json({ error: 'Username and password are required' });
+  }
+
+  // Hash password with SHA1 to match HTPL system
+  const crypto = require('crypto');
+  const hashedPassword = crypto.createHash('sha1').update(password).digest('hex').toUpperCase();
+
+  db.query(
+    "CALL sp_UpsertUserJMS(?, ?, ?, ?, ?, ?, 1)",
+    [username, hashedPassword, userGroupId, clientGroup || null, createdBy, updatedBy],
+    (err, results) => {
+      if (err) return dbError(res, err, 'POST /api/jms/users');
+      const retVal = results[0] ? results[0][0]?.result : null;
+      if (retVal === -1) {
+        return res.status(400).json({ error: 'Username already exists' });
+      }
+      // Fetch the newly created user's ID
+      db.query("CALL sp_GetUserIdByUsernameJMS(?)", [username], (err2, userCall) => {
+        const userResult = err2 ? [] : (userCall[0] || []);
+        if (userResult.length === 0) {
+          return res.json({ success: true, message: 'User added successfully' });
+        }
+        res.json({ success: true, message: 'User added successfully', userId: userResult[0].UserId });
+      });
+    }
+  );
+});
+
+// Update JMS user
+app.put('/api/jms/users/:username', verifyToken, requireRole('admin'), (req, res) => {
+  const { username } = req.params;
+  const { password, userGroupId, clientGroup, updatedBy } = req.body;
+
+  // Hash password with SHA1 if provided, otherwise null (no password change)
+  let hashedPassword = null;
+  if (password) {
+    const crypto = require('crypto');
+    hashedPassword = crypto.createHash('sha1').update(password).digest('hex').toUpperCase();
+  }
+
+  db.query(
+    "CALL sp_UpsertUserJMS(?, ?, ?, ?, ?, ?, 2)",
+    [username, hashedPassword, userGroupId, clientGroup || null, null, updatedBy],
+    (err) => {
+      if (err) return dbError(res, err, 'PUT /api/jms/users/:username');
+      res.json({ success: true, message: 'User updated successfully' });
+    }
+  );
+});
+
+// Delete JMS user
+app.delete('/api/jms/users/:username', verifyToken, requireRole('admin'), (req, res) => {
+  const { username } = req.params;
+
+  db.query("CALL SP_DeleteUser(?)", [username], (err, results) => {
+    if (err) {
+      console.error('Error deleting JMS user:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json({ success: true, message: 'User deleted successfully' });
+  });
+});
+
+// JMS user login/validation
+app.post('/api/jms/auth/login', loginRateLimit, (req, res) => {
+  const { username, password } = req.body;
+
+  if (!username || !password) {
+    return res.status(400).json({ error: 'Username and password are required' });
+  }
+
+  db.query("CALL SP_ValidateUser_JMS(?, ?)", [username, password], (err, results) => {
+    if (err) {
+      console.error('Error validating JMS user:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    
+    if (results[0] && results[0].length > 0) {
+      const user = results[0][0];
+      // Generate JWT token
+      const token = jwt.sign(
+        { username, userGroupId: user.usergroupid, clientId: user.client_id },
+        JWT_SECRET,
+        { expiresIn: '24h' }
+      );
+      res.json({ 
+        success: true, 
+        token, 
+        userGroupId: user.usergroupid, 
+        clientId: user.client_id 
+      });
+    } else {
+      res.status(401).json({ error: 'Invalid username or password' });
+    }
+  });
+});
+
+// Get TSS job numbers for the Multipliers page with optional "show all jobs" filter.
+// Always calls proc with "Yes" to avoid MySQL NOT IN + NULL trap in the proc's "No" branch,
+// then filters unbilled jobs at the application level using a separate IS NOT NULL query.
+app.get('/api/jms/reports/tss-jobs', verifyToken, (req, res) => {
+  const { clientId, month, year, alljobs } = req.query;
+  if (!clientId || !month || !year) return res.status(400).json({ error: 'clientId, month, and year are required' });
+
+  db.query(
+    "CALL SP_GetTssNoforReport(?, 'Yes', ?, ?)",
+    [clientId, parseInt(month), parseInt(year)],
+    (err, results) => {
+      if (err) return dbError(res, err, 'GET /api/jms/reports/tss-jobs');
+      const allJobs = (results[0] || []).map(r => r.TSS_Job_No || r.tss_job_no).filter(Boolean);
+
+      if (alljobs === 'Yes') {
+        return res.json(allJobs);
+      }
+
+      // "No": return only jobs that have no rows in job_location_multiplier yet.
+      // We filter here (not in the proc) to avoid the SQL NULL trap: if any row in
+      // job_location_multiplier has TSS_Job_No = NULL, NOT IN returns UNKNOWN for every row.
+      db.query(
+        "SELECT DISTINCT TSS_Job_No FROM job_location_multiplier WHERE TSS_Job_No IS NOT NULL",
+        (err2, billedResults) => {
+          if (err2) return dbError(res, err2, 'GET /api/jms/reports/tss-jobs (billed filter)');
+          const billedSet = new Set((billedResults || []).map(r => r.TSS_Job_No || r.tss_job_no));
+          res.json(allJobs.filter(jobNo => !billedSet.has(jobNo)));
+        }
+      );
+    }
+  );
+});
+
+// ----- BILLING REPORT -----
+// Get billing report (requires JOB_BILLING_REPORT: admin, htpl_admin, client)
+app.get('/api/jms/reports/billing', verifyToken, requireRole('admin', 'htpl_admin', 'client'), (req, res) => {
+  const { clientId, month, year } = req.query;
+
+  if (!clientId || !month || !year) {
+    return res.status(400).json({ error: 'Client ID, month, and year are required' });
+  }
+
+  db.query(
+    "CALL SP_GetReportBillingFinal(?, ?, ?)",
+    [clientId, parseInt(month), parseInt(year)],
+    (err, results) => {
+      if (err) {
+        console.error('Error fetching billing report:', err);
+        return res.status(500).json({ error: 'Database error', details: err.message });
+      }
+      // Map SQL field names to frontend field names
+      // SQL returns: Client_Name, TSS_Job_No, Job_Name, Job_Type, Total_Locations, Time_Diff, hours, Job_Actu_Bill_Hrs
+      const mappedResults = (results[0] || []).map(row => ({
+        jobNo: row.TSS_Job_No,
+        jobName: row.Job_Name,
+        clientName: row.Client_Name,
+        jobType: row.Job_Type,
+        totalLocations: row.Total_Locations,
+        surveyHours: row.Time_Diff,           // Survey Hours (Time_Diff)
+        totalSurveyHours: row.hours,          // Total Survey Hours (hours)
+        multiplierSum: row.Job_Actu_Bill_Hrs  // Total Billing Hours
+      }));
+      res.json(mappedResults);
+    }
+  );
+});
+
+// Export billing report as XLSX (with totals row)
+app.get('/api/jms/reports/billing/export', verifyToken, requireRole('admin', 'htpl_admin', 'client'), (req, res) => {
+  const { clientId, month, year } = req.query;
+
+  if (!clientId || !month || !year) {
+    return res.status(400).json({ error: 'Client ID, month, and year are required' });
+  }
+
+  db.query(
+    "CALL SP_GetReportBillingFinal(?, ?, ?)",
+    [clientId, parseInt(month), parseInt(year)],
+    async (err, results) => {
+      if (err) {
+        console.error('Error fetching billing report for export:', err);
+        return res.status(500).json({ error: 'Database error', details: err.message });
+      }
+
+      const rows = (results[0] || []).map((row) => ({
+        jobNo: row.TSS_Job_No || '',
+        jobName: row.Job_Name || '',
+        jobType: row.Job_Type || '',
+        totalLocations: parseFloat(row.Total_Locations || 0),
+        surveyHours: parseFloat(row.Time_Diff || 0),
+        totalSurveyHours: parseFloat(row.hours || 0),
+        billingHours: parseFloat(row.Job_Actu_Bill_Hrs || 0),
+      }));
+
+      const totals = rows.reduce(
+        (acc, row) => ({
+          totalLocations: acc.totalLocations + row.totalLocations,
+          surveyHours: acc.surveyHours + row.surveyHours,
+          totalSurveyHours: acc.totalSurveyHours + row.totalSurveyHours,
+          billingHours: acc.billingHours + row.billingHours,
+        }),
+        { totalLocations: 0, surveyHours: 0, totalSurveyHours: 0, billingHours: 0 }
+      );
+
+      try {
+        const workbook = new ExcelJS.Workbook();
+        const worksheet = workbook.addWorksheet('Billing Report');
+
+        worksheet.columns = [
+          { header: 'Job Name', key: 'jobName', width: 45 },
+          { header: 'Job Type', key: 'jobType', width: 20 },
+          { header: 'No. of Locations', key: 'totalLocations', width: 18 },
+          { header: 'Survey Hours', key: 'surveyHours', width: 16 },
+          { header: 'Total Survey Hours', key: 'totalSurveyHours', width: 20 },
+          { header: 'Total Billing Hours', key: 'billingHours', width: 20 },
+        ];
+
+        rows.forEach((row) => {
+          worksheet.addRow({
+            jobName: `${row.jobNo} - ${row.jobName}`,
+            jobType: row.jobType,
+            totalLocations: row.totalLocations,
+            surveyHours: row.surveyHours,
+            totalSurveyHours: row.totalSurveyHours,
+            billingHours: row.billingHours,
+          });
+        });
+
+        const totalRow = worksheet.addRow({
+          jobName: 'TOTAL',
+          jobType: '',
+          totalLocations: totals.totalLocations,
+          surveyHours: totals.surveyHours,
+          totalSurveyHours: totals.totalSurveyHours,
+          billingHours: totals.billingHours,
+        });
+
+        worksheet.getRow(1).font = { bold: true };
+        totalRow.font = { bold: true };
+
+        const fileName = `billing_report_${clientId}_${month}_${year}.xlsx`;
+        res.setHeader(
+          'Content-Type',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        );
+        res.setHeader('Content-Disposition', `attachment; filename=${fileName}`);
+
+        await workbook.xlsx.write(res);
+        res.end();
+      } catch (exportErr) {
+        console.error('Error generating billing XLSX export:', exportErr);
+        res.status(500).json({ error: 'Failed to generate export' });
+      }
+    }
+  );
+});
+
+// ----- JOB PRIORITY -----
+// Get priority info for a job
+app.get('/api/jms/jobs/:jobNo/priority', verifyToken, (req, res) => {
+  const { jobNo } = req.params;
+
+  db.query("CALL SP_GetPriorityinfo(?)", [jobNo], (err, results) => {
+    if (err) {
+      console.error('Error fetching priority info:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0] ? results[0][0] : null);
+  });
+});
+
+// ----- DASHBOARD STATS -----
+// Get dashboard summary (jobs count by status)
+app.get('/api/jms/dashboard/summary', verifyToken, (req, res) => {
+  db.query("CALL sp_GetDashboardSummary()", (err, results) => {
+    if (err) return dbError(res, err, 'GET /api/jms/dashboard/summary');
+    res.json(results[0]);
+  });
+});
+
+// Get dashboard jobs (matching HTPL Dashboard PopulateDashboard - returns jobs + statuses)
+app.get('/api/jms/dashboard/jobs', verifyToken, (req, res) => {
+  let { clientId, month, year } = req.query;
+  
+  // Parse parameters like HTPL does
+  let pClientId = String(clientId || '0');
+  // Enforce client isolation: a client user may only read their own clientIds.
+  if (req.userRole === 'client') {
+    const scoped = scopeClientId(req, pClientId);
+    if (scoped === null) return res.status(403).json({ error: 'Forbidden: client not allowed for this clientId' });
+    pClientId = scoped;
+  }
+  const pMonth = parseInt(month) || 0;
+  const pYear = parseInt(year) || 0;
+
+  // SP_GetJobs returns 2 result sets: jobs and statuses (matching HTPL)
+  db.query("CALL SP_GetJobs(?, ?, ?)", [pClientId, pMonth, pYear], (err, results) => {
+    if (err) {
+      console.error('Error fetching dashboard jobs:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    const jobs = results[0] || [];
+    const statuses = results[1] || [];
+    
+    // Merge priority info from job_priority table
+    if (jobs.length === 0) return res.json({ jobs, statuses });
+    
+    const jobNos = jobs.map(j => j.TSS_Job_No || j.tss_job_no).filter(Boolean);
+    if (jobNos.length === 0) return res.json({ jobs, statuses });
+    
+    db.query(
+      "CALL sp_GetJobPrioritiesByCsv(?)",
+      [jobNos.join(',')],
+      (err2, priorityCall) => {
+        if (err2) {
+          console.error('Error fetching priority info for dashboard:', err2.message);
+          return res.json({ jobs, statuses });
+        }
+        const priorityResults = priorityCall[0] || [];
+        const priorityMap = {};
+        (priorityResults || []).forEach(p => {
+          priorityMap[p.TSS_Job_No] = p.Priority;
+        });
+        const mergedJobs = jobs.map(job => ({
+          ...job,
+          priority: priorityMap[job.TSS_Job_No || job.tss_job_no] || 0
+        }));
+        res.json({ jobs: mergedJobs, statuses });
+      }
+    );
+  });
+});
+
+// Get job details for popup (matching HTPL getmultiplierrecored)
+app.get('/api/jms/jobs/:jobNo/details', verifyToken, (req, res) => {
+  const { jobNo } = req.params;
+
+  db.query("CALL SP_GetJobinfo(?)", [jobNo], (err, results) => {
+    if (err) {
+      console.error('Error fetching job details:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0] ? results[0][0] : null);
+  });
+});
+
+// Get job locations for popup (matching HTPL tbLocDetails)
+app.get('/api/jms/jobs/:jobNo/locations', verifyToken, (req, res) => {
+  const { jobNo } = req.params;
+
+  db.query("CALL SP_GetLocations(?)", [jobNo], (err, results) => {
+    if (err) {
+      console.error('Error fetching job locations:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0] || []);
+  });
+});
+
+// Update job status (matching HTPL dropdown change)
+app.post('/api/jms/jobs/:jobNo/status', verifyToken, requireRole(...ROLES_JOB_WRITE), (req, res) => {
+  const { jobNo } = req.params;
+  const { status, updatedBy } = req.body;
+
+  db.query(
+    "CALL sp_SetJobStatusDirect(?, ?, ?)",
+    [jobNo, status, updatedBy || 'Admin'],
+    (err) => {
+      if (err) return dbError(res, err, 'POST /api/jms/jobs/:jobNo/status');
+      res.json({ success: true, message: 'Status updated successfully' });
+    }
+  );
+});
+
+// Update job expected delivery date
+app.post('/api/jms/jobs/:jobNo/expected-date', verifyToken, requireRole(...ROLES_JOB_WRITE), (req, res) => {
+  const { jobNo } = req.params;
+  const { expectedDate, updatedBy } = req.body;
+
+  db.query(
+    "CALL sp_SetJobExpectedDate(?, ?, ?)",
+    [jobNo, expectedDate, updatedBy || 'Admin'],
+    (err) => {
+      if (err) return dbError(res, err, 'POST /api/jms/jobs/:jobNo/expected-date');
+      res.json({ success: true, message: 'Expected delivery date updated successfully' });
+    }
+  );
+});
+
+// Get all job numbers (for dropdowns)
+app.get('/api/jms/job-numbers', verifyToken, (req, res) => {
+  db.query("CALL sp_get_all_jobnos()", (err, results) => {
+    if (err) {
+      console.error('Error fetching job numbers:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0]);
+  });
+});
+
+// =====================================================
+// TSS Groups & Job Assignment API Endpoints
+// =====================================================
+
+// ----- TSS GROUPS -----
+// Get all groups
+app.get('/api/tss/groups', verifyToken, (req, res) => {
+  db.query("CALL SP_GetTSSGroups()", (err, results) => {
+    if (err) {
+      console.error('Error fetching TSS groups:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0]);
+  });
+});
+
+// Add new group (admin only)
+app.post('/api/tss/groups', verifyToken, requireRole('admin'), (req, res) => {
+  const { groupName, description } = req.body;
+  if (!groupName) {
+    return res.status(400).json({ error: 'Group name is required' });
+  }
+  db.query("CALL SP_AddTSSGroup(?, ?, ?)", [groupName, description || null, req.userId], (err, results) => {
+    if (err) {
+      console.error('Error adding TSS group:', err);
+      if (err.code === 'ER_DUP_ENTRY') {
+        return res.status(400).json({ error: 'Group name already exists' });
+      }
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json({ success: true, groupId: results[0]?.[0]?.group_id });
+  });
+});
+
+// Update group (admin only)
+app.put('/api/tss/groups/:groupId', verifyToken, requireRole('admin'), (req, res) => {
+  const { groupId } = req.params;
+  const { groupName, description, isActive } = req.body;
+  db.query("CALL SP_UpdateTSSGroup(?, ?, ?, ?)", [groupId, groupName, description || null, isActive ?? 1], (err) => {
+    if (err) {
+      console.error('Error updating TSS group:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json({ success: true });
+  });
+});
+
+// Delete group (admin only - soft delete)
+app.delete('/api/tss/groups/:groupId', verifyToken, requireRole('admin'), (req, res) => {
+  const { groupId } = req.params;
+  db.query("CALL SP_DeleteTSSGroup(?)", [groupId], (err) => {
+    if (err) {
+      console.error('Error deleting TSS group:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json({ success: true });
+  });
+});
+
+// ----- TSS GROUP MEMBERS -----
+// Get members of a group
+app.get('/api/tss/groups/:groupId/members', verifyToken, (req, res) => {
+  const { groupId } = req.params;
+  db.query("CALL SP_GetTSSGroupMembers(?)", [groupId], (err, results) => {
+    if (err) {
+      console.error('Error fetching group members:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0]);
+  });
+});
+
+// Add member to group (admin only)
+app.post('/api/tss/groups/:groupId/members', verifyToken, requireRole('admin'), (req, res) => {
+  const { groupId } = req.params;
+  const { userId, isLeader } = req.body;
+  if (!userId) {
+    return res.status(400).json({ error: 'User ID is required' });
+  }
+  db.query("CALL SP_AddTSSGroupMember(?, ?, ?)", [groupId, userId, isLeader ? 1 : 0], (err, results) => {
+    if (err) {
+      console.error('Error adding group member:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json({ success: true });
+  });
+});
+
+// Remove member from group (admin only)
+app.delete('/api/tss/groups/:groupId/members/:userId', verifyToken, requireRole('admin'), (req, res) => {
+  const { groupId, userId } = req.params;
+  db.query("CALL SP_RemoveTSSGroupMember(?, ?)", [groupId, userId], (err) => {
+    if (err) {
+      console.error('Error removing group member:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json({ success: true });
+  });
+});
+
+// Get group info for the logged-in user
+app.get('/api/tss/my-group', verifyToken, (req, res) => {
+  db.query("CALL SP_GetUserGroup(?)", [req.userId], (err, results) => {
+    if (err) {
+      console.error('Error fetching user group:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0] || []);
+  });
+});
+
+// Get all group users (for admin dropdown when managing groups)
+app.get('/api/tss/group-users', verifyToken, requireRole('admin'), (req, res) => {
+  db.query("CALL sp_GetGroupUsersJMS()", (err, results) => {
+    if (err) return dbError(res, err, 'GET /api/tss/group-users');
+    res.json(results[0]);
+  });
+});
+
+// Get all user-to-TSS-group assignments (admin only)
+app.get('/api/tss/user-group-assignments', verifyToken, requireRole('admin'), (req, res) => {
+  db.query("CALL sp_GetUserGroupAssignments()", (err, results) => {
+    if (err) return dbError(res, err, 'GET /api/tss/user-group-assignments');
+    res.json(results[0]);
+  });
+});
+
+// ----- JOB ASSIGNMENTS -----
+// Assign job to a group member (group leader or admin)
+app.post('/api/tss/assignments', verifyToken, requireRole('admin', 'group'), (req, res) => {
+  const { tssJobNo, locationId, groupId, assignedTo, dueDate, notes } = req.body;
+  if (!tssJobNo || !groupId || !assignedTo) {
+    return res.status(400).json({ error: 'Job number, group, and assignee are required' });
+  }
+  db.query(
+    "CALL SP_AssignJobToMember(?, ?, ?, ?, ?, ?, ?)",
+    [tssJobNo, locationId || null, groupId, assignedTo, req.userId, dueDate || null, notes || null],
+    (err, results) => {
+      if (err) {
+        console.error('Error assigning job:', err);
+        return res.status(500).json({ error: 'Database error', details: err.message });
+      }
+      res.json({ success: true, assignmentId: results[0]?.[0]?.assignment_id });
+    }
+  );
+});
+
+// Get job assignments for a group
+app.get('/api/tss/assignments/group/:groupId', verifyToken, (req, res) => {
+  const { groupId } = req.params;
+  db.query("CALL SP_GetGroupJobAssignments(?)", [groupId], (err, results) => {
+    if (err) {
+      console.error('Error fetching group assignments:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0]);
+  });
+});
+
+// Get job assignments for the logged-in user
+app.get('/api/tss/assignments/my', verifyToken, (req, res) => {
+  db.query("CALL SP_GetUserJobAssignments(?)", [req.userId], (err, results) => {
+    if (err) {
+      console.error('Error fetching user assignments:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json(results[0]);
+  });
+});
+
+// Update assignment status
+app.put('/api/tss/assignments/:assignmentId/status', verifyToken, (req, res) => {
+  const { assignmentId } = req.params;
+  const { status } = req.body;
+  const validStatuses = ['ASSIGNED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'];
+  if (!validStatuses.includes(status)) {
+    return res.status(400).json({ error: 'Invalid status. Must be: ' + validStatuses.join(', ') });
+  }
+  db.query("CALL SP_UpdateJobAssignmentStatus(?, ?)", [assignmentId, status], (err) => {
+    if (err) {
+      console.error('Error updating assignment status:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json({ success: true });
+  });
+});
+
+// Delete assignment (admin or group leader)
+app.delete('/api/tss/assignments/:assignmentId', verifyToken, requireRole('admin', 'group'), (req, res) => {
+  const { assignmentId } = req.params;
+  db.query("CALL SP_DeleteJobAssignment(?)", [assignmentId], (err) => {
+    if (err) {
+      console.error('Error deleting assignment:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    res.json({ success: true });
+  });
+});
+
+// Get available jobs for assignment (jobs not yet fully assigned)
+app.get('/api/tss/available-jobs', verifyToken, (req, res) => {
+  db.query("CALL sp_GetAvailableJobsForAssign()", (err, results) => {
+    if (err) return dbError(res, err, 'GET /api/tss/available-jobs');
+    res.json(results[0]);
+  });
+});
+
+// Get locations for a job (for assignment)
+app.get('/api/tss/jobs/:jobNo/locations', verifyToken, (req, res) => {
+  const { jobNo } = req.params;
+  db.query("CALL sp_GetJobLocationsForAssign(?)", [jobNo], (err, results) => {
+    if (err) return dbError(res, err, 'GET /api/tss/jobs/:jobNo/locations');
+    res.json(results[0]);
+  });
+});
+
+// =====================================================
+// Staff Job Assignments (TC Data Entry Groups)
+// =====================================================
+
+const mapGroupNameToStaffType = (groupName) => {
+  if (!groupName || typeof groupName !== 'string') return null;
+  // Supports names like "Group A", "Team B", or plain "C"
+  const match = groupName.toUpperCase().match(/\b(?:GROUP|TEAM)?\s*([A-G])\b/);
+  if (!match) return null;
+  return match[1].charCodeAt(0) - 64; // A=>1 ... G=>7
+};
+
+const resolveEffectiveGroupId = (req, requestedGroupId, callback) => {
+  const parsedRequested = requestedGroupId ? parseInt(requestedGroupId, 10) : null;
+
+  if (req.userRole === 'admin') {
+    if (!parsedRequested) {
+      const err = new Error('groupId is required');
+      err.status = 400;
+      return callback(err);
+    }
+    return callback(null, parsedRequested);
+  }
+
+  // For group users, always resolve from membership to avoid mismatches/tampering.
+  db.query(
+    "CALL sp_GetEffectiveGroupId(?)",
+    [req.userId],
+    (err, callRows) => {
+      if (err) return callback(err);
+      const rows = callRows[0] || [];
+      if (!rows || rows.length === 0) {
+        const noGroupErr = new Error('No active TSS group mapping found for this user');
+        noGroupErr.status = 403;
+        return callback(noGroupErr);
+      }
+      const effectiveGroupId = rows[0].group_id;
+
+      if (parsedRequested && parsedRequested !== effectiveGroupId) {
+        const forbiddenErr = new Error('You can only access your own group data');
+        forbiddenErr.status = 403;
+        return callback(forbiddenErr);
+      }
+
+      callback(null, effectiveGroupId);
+    }
+  );
+};
+
+const resolveStaffTypeForGroup = (groupId, callback) => {
+  db.query(
+    "CALL sp_GetGroupNameById(?)",
+    [groupId],
+    (err, callRows) => {
+      if (err) return callback(err);
+
+      const rows = callRows[0] || [];
+      // Legacy/default behavior: StaffType = numeric group id
+      let staffType = parseInt(groupId, 10);
+
+      // Group names (Group A..G) map to StaffType 1..7 in staff records.
+      const groupName = rows?.[0]?.group_name;
+      const mapped = mapGroupNameToStaffType(groupName);
+      if (mapped) {
+        staffType = mapped;
+      }
+
+      callback(null, staffType);
+    }
+  );
+};
+
+const parseDateParts = (dateStr) => {
+  const m = String(dateStr || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const year = parseInt(m[1], 10);
+  const month = parseInt(m[2], 10);
+  const day = parseInt(m[3], 10);
+  if (!year || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return { year, month, day };
+};
+
+// Get present staff members for a group.
+// Staff mapping supports both:
+// 1) legacy direct mapping (StaffType == group_id)
+// 2) Group A..G name mapping (A=>1 ... G=>7)
+app.get('/api/tss/group-staff-present', verifyToken, requireRole('admin', 'group'), (req, res) => {
+  const { groupId, date } = req.query;
+  const targetDate = date || new Date().toISOString().slice(0, 10);
+
+  const dateParts = parseDateParts(targetDate);
+  if (!dateParts) {
+    return res.status(400).json({ error: 'Invalid date format. Use YYYY-MM-DD' });
+  }
+
+  resolveEffectiveGroupId(req, groupId, (groupErr, effectiveGroupId) => {
+    if (groupErr) {
+      const status = groupErr.status || 500;
+      return res.status(status).json({ error: groupErr.message });
+    }
+
+    resolveStaffTypeForGroup(effectiveGroupId, (staffTypeErr, staffType) => {
+      if (staffTypeErr) {
+        console.error('Error resolving staff type for group:', staffTypeErr);
+        return res.status(500).json({ error: 'Database error', details: staffTypeErr.message });
+      }
+
+      const { year, month, day } = dateParts;
+      db.query("CALL sp_GetGroupStaffByDate(?, ?, ?, ?, ?)", [year, month, day, staffType, 1], (err, callResults) => {
+        if (err) return dbError(res, err, 'GET /api/tss/group-staff-present');
+        res.json((callResults && callResults[0]) || []);
+      });
+    });
+  });
+});
+
+// Get all staff members for a group (including absent, for attendance view)
+app.get('/api/tss/group-staff-all', verifyToken, requireRole('admin', 'group'), (req, res) => {
+  const { groupId, date } = req.query;
+  const targetDate = date || new Date().toISOString().slice(0, 10);
+
+  const dateParts = parseDateParts(targetDate);
+  if (!dateParts) {
+    return res.status(400).json({ error: 'Invalid date format. Use YYYY-MM-DD' });
+  }
+
+  resolveEffectiveGroupId(req, groupId, (groupErr, effectiveGroupId) => {
+    if (groupErr) {
+      const status = groupErr.status || 500;
+      return res.status(status).json({ error: groupErr.message });
+    }
+
+    resolveStaffTypeForGroup(effectiveGroupId, (staffTypeErr, staffType) => {
+      if (staffTypeErr) {
+        console.error('Error resolving staff type for group:', staffTypeErr);
+        return res.status(500).json({ error: 'Database error', details: staffTypeErr.message });
+      }
+
+      const { year, month, day } = dateParts;
+      db.query("CALL sp_GetGroupStaffByDate(?, ?, ?, ?, ?)", [year, month, day, staffType, 0], (err, callResults) => {
+        if (err) return dbError(res, err, 'GET /api/tss/group-staff-all');
+        res.json((callResults && callResults[0]) || []);
+      });
+    });
+  });
+});
+
+// Start a staff job assignment
+app.post('/api/tss/staff-job-assign', verifyToken, requireRole('admin', 'group'), (req, res) => {
+  const { staffId, jobNo, locationId, groupId } = req.body;
+  if (!staffId || !jobNo || !locationId) {
+    return res.status(400).json({ error: 'staffId, jobNo, and locationId are required' });
+  }
+
+  resolveEffectiveGroupId(req, groupId, (groupErr, effectiveGroupId) => {
+    if (groupErr) {
+      const status = groupErr.status || 500;
+      return res.status(status).json({ error: groupErr.message });
+    }
+
+    db.query(
+      "CALL SP_StartStaffJobAssignment(?, ?, ?, ?, ?)",
+      [staffId, jobNo, locationId, req.userId, effectiveGroupId],
+      (err, results) => {
+        if (err) return dbError(res, err, 'POST /api/tss/staff-job-assign');
+        const newId = results?.[0]?.[0]?.id;
+        return res.json({ success: true, id: newId });
+      }
+    );
+  });
+});
+
+// Finish a staff job assignment
+app.put('/api/tss/staff-job-assign/:id/finish', verifyToken, requireRole('admin', 'group'), (req, res) => {
+  const { id } = req.params;
+
+  const doFinish = () => {
+    db.query("CALL SP_FinishStaffJobAssignment(?)", [id], (err, results) => {
+      if (err) return dbError(res, err, 'PUT /api/tss/staff-job-assign/:id/finish');
+      const affected = results?.[0]?.[0]?.affected || 0;
+      if (affected === 0) {
+        return res.status(404).json({ error: 'Assignment not found or already finished' });
+      }
+      return res.json({ success: true });
+    });
+  };
+
+  if (req.userRole === 'group') {
+    resolveEffectiveGroupId(req, null, (groupErr, effectiveGroupId) => {
+      if (groupErr) {
+        const status = groupErr.status || 500;
+        return res.status(status).json({ error: groupErr.message });
+      }
+
+      db.query(
+        "CALL sp_GetAssignmentForFinish(?)",
+        [id],
+        (checkErr, checkCall) => {
+          if (checkErr) return dbError(res, checkErr, 'finish assignment (ownership check)');
+          const rows = checkCall[0] || [];
+          if (!rows || rows.length === 0 || rows[0].finish_datetime) {
+            return res.status(404).json({ error: 'Assignment not found or already finished' });
+          }
+          if (rows[0].group_id !== effectiveGroupId) {
+            return res.status(403).json({ error: 'You can only finish assignments for your own group' });
+          }
+          return doFinish();
+        }
+      );
+    });
+  } else {
+    doFinish();
+  }
+});
+
+// Get active (unfinished) staff job assignments for a group
+app.get('/api/tss/staff-job-assignments/active', verifyToken, requireRole('admin', 'group'), (req, res) => {
+  const { groupId } = req.query;
+
+  resolveEffectiveGroupId(req, groupId, (groupErr, effectiveGroupId) => {
+    if (groupErr) {
+      const status = groupErr.status || 500;
+      return res.status(status).json({ error: groupErr.message });
+    }
+
+    db.query("CALL SP_GetActiveStaffJobAssignments(?)", [effectiveGroupId], (err, results) => {
+      if (err) return dbError(res, err, 'GET /api/tss/staff-job-assignments/active');
+      return res.json(results[0] || []);
+    });
+  });
+});
+
+// Get staff job assignments for a group by date
+app.get('/api/tss/staff-job-assignments/by-date', verifyToken, requireRole('admin', 'group'), (req, res) => {
+  const { groupId } = req.query;
+  const { date } = req.query;
+  const targetDate = date || new Date().toISOString().slice(0, 10);
+  const dateParts = parseDateParts(targetDate);
+  if (!dateParts) {
+    return res.status(400).json({ error: 'Invalid date format. Use YYYY-MM-DD' });
+  }
+
+  resolveEffectiveGroupId(req, groupId, (groupErr, effectiveGroupId) => {
+    if (groupErr) {
+      const status = groupErr.status || 500;
+      return res.status(status).json({ error: groupErr.message });
+    }
+
+    db.query("CALL SP_GetStaffJobAssignmentsByDate(?, ?)", [effectiveGroupId, targetDate], (err, results) => {
+      if (err) return dbError(res, err, 'GET /api/tss/staff-job-assignments/by-date');
+      return res.json(results[0] || []);
+    });
+  });
 });
 
 // Start Server
