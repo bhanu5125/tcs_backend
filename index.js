@@ -42,10 +42,11 @@ app.use((req, res, next) => {
 // =====================================================
 const ROLES = {
   ADMIN: { id: 1, key: 'admin', label: 'ADMIN' },
-  HTPL_ADMIN: { id: 2, key: 'htpl_admin', label: 'HTPL ADMIN' },
+  HTPL_ADMIN: { id: 2, key: 'htpl_admin', label: 'Job Admin' }, // formerly "HTPL Admin" - relabeled, permissions unchanged
   HTPL_USER: { id: 3, key: 'htpl_user', label: 'HTPL USER' },
   CLIENT: { id: 4, key: 'client', label: 'CLIENT' },
   GROUP: { id: 5, key: 'group', label: 'GROUP' },
+  STAFF_ADMIN: { id: 6, key: 'staff_admin', label: 'Staff Admin' },
 };
 
 const ROLE_MAP = {
@@ -54,6 +55,7 @@ const ROLE_MAP = {
   3: 'htpl_user',
   4: 'client',
   5: 'group',
+  6: 'staff_admin',
 };
 
 // Role-based access middleware
@@ -2001,8 +2003,8 @@ app.get('/api/jms/jobs/:jobNo', verifyToken, (req, res) => {
 });
 
 
-// Add new job (requires JOBS_ADD permission: admin, htpl_admin, htpl_user)
-app.post('/api/jms/jobs', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user'), (req, res) => {
+// Add new job (requires JOBS_ADD permission: admin, htpl_admin, htpl_user, staff_admin)
+app.post('/api/jms/jobs', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user', 'staff_admin'), (req, res) => {
   const { 
     tssJobNo, clientId, jobName, jobType, totalLocations, 
     classification, expectedDeliveryDate, createdBy 
@@ -2027,8 +2029,8 @@ app.post('/api/jms/jobs', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_
   );
 });
 
-// Update job
-app.put('/api/jms/jobs/:jobNo', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user'), (req, res) => {
+// Update job (requires JOBS_UPDATE permission: admin, htpl_admin, htpl_user, staff_admin)
+app.put('/api/jms/jobs/:jobNo', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user', 'staff_admin'), (req, res) => {
   const { jobNo } = req.params;
   const { 
     clientId, jobName, jobType, totalLocations, classification, 
@@ -2052,7 +2054,7 @@ app.put('/api/jms/jobs/:jobNo', verifyToken, requireRole('admin', 'htpl_admin', 
 });
 
 // Update client job number (TSS_Job_No) across all linked JMS tables
-app.put('/api/jms/jobs/:jobNo/job-no', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user'), (req, res) => {
+app.put('/api/jms/jobs/:jobNo/job-no', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user', 'staff_admin'), (req, res) => {
   const { jobNo } = req.params;
   const { newJobNo } = req.body;
 
@@ -2135,7 +2137,7 @@ app.delete('/api/jms/jobs/:jobNo', verifyToken, requireRole('admin', 'htpl_admin
 
 // ----- JOB SURVEY DATES -----
 // Add job survey date
-app.post('/api/jms/jobs/:jobNo/survey-dates', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user'), (req, res) => {
+app.post('/api/jms/jobs/:jobNo/survey-dates', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user', 'staff_admin'), (req, res) => {
   const { jobNo } = req.params;
   const { surveyStartTime, surveyEndTime, surveyPeriodNo } = req.body;
 
@@ -2153,7 +2155,7 @@ app.post('/api/jms/jobs/:jobNo/survey-dates', verifyToken, requireRole('admin', 
 });
 
 // Update job survey date
-app.put('/api/jms/jobs/:jobNo/survey-dates', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user'), (req, res) => {
+app.put('/api/jms/jobs/:jobNo/survey-dates', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user', 'staff_admin'), (req, res) => {
   const { jobNo } = req.params;
   const { surveyStartTime, surveyEndTime, surveyPeriodNo } = req.body;
 
@@ -2172,7 +2174,7 @@ app.put('/api/jms/jobs/:jobNo/survey-dates', verifyToken, requireRole('admin', '
 
 // ----- LOCATIONS -----
 // Add location to job
-app.post('/api/jms/jobs/:jobNo/locations', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user'), (req, res) => {
+app.post('/api/jms/jobs/:jobNo/locations', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user', 'staff_admin'), (req, res) => {
   const { jobNo } = req.params;
   const { locationId, locationName, icType, actualMultiplier } = req.body;
 
@@ -2190,8 +2192,8 @@ app.post('/api/jms/jobs/:jobNo/locations', verifyToken, requireRole('admin', 'ht
   );
 });
 
-// Delete location from job
-app.delete('/api/jms/jobs/:jobNo/locations/:locationId', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user'), (req, res) => {
+// Delete location from job (part of the update-job save flow, see UpdateJob.jsx)
+app.delete('/api/jms/jobs/:jobNo/locations/:locationId', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user', 'staff_admin'), (req, res) => {
   const { jobNo, locationId } = req.params;
 
   db.query(
