@@ -82,8 +82,8 @@ const requireRole = (...allowedRoles) => {
 // Role groupings for requireRole(...)
 const ROLES_STAFF = ['admin', 'htpl_admin', 'htpl_user'];        // staff add/update
 const ROLES_PAYROLL = ['admin'];                                 // salary / payroll
-const ROLES_ATTENDANCE_WRITE = ['admin', 'htpl_user', 'group'];  // edit attendance
-const ROLES_JOB_WRITE = ['admin', 'htpl_admin', 'htpl_user'];    // job mutations
+const ROLES_ATTENDANCE_WRITE = ['admin', 'htpl_admin', 'staff_admin', 'group'];  // edit attendance
+const ROLES_JOB_WRITE = ['admin', 'htpl_admin', 'htpl_user', 'staff_admin'];    // job mutations
 
 // Generic DB error responder: log full detail on the server, return a generic
 // message to the client (no schema / stored-procedure details leaked).
@@ -1788,8 +1788,8 @@ app.put('/api/jms/jobs/:jobNo/status', verifyToken, requireRole('admin', 'htpl_a
   );
 });
 
-// Set/unset job priority
-app.post('/api/jms/jobs/:jobNo/priority', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user'), (req, res) => {
+// Set/unset job priority (staff_admin: part of the Dashboard update access grant)
+app.post('/api/jms/jobs/:jobNo/priority', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user', 'staff_admin'), (req, res) => {
   const { jobNo } = req.params;
   const { clientId, jobName, jobType, totalLocations, priority } = req.body;
 
