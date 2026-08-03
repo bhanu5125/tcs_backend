@@ -422,14 +422,40 @@ BEGIN
 END$$
 
 -- Replaces inline UPDATE in POST /api/jms/jobs/:jobNo/status
+--
+-- MUST maintain Sent_Date alongside Status. Sent_Date is the *only* thing
+-- SP_GetReportBillingFinal keys the billing month off, so a job left
+-- Status='SUBMITTED' with Sent_Date NULL can never be billed - it is invisible
+-- to the Billing Report in every month, forever. This procedure originally set
+-- Status alone, which is how that state got created: both UI paths that submit
+-- a job (Jobs list and Dashboard status dropdowns) POST to this route.
+-- Legacy SP_UpdateJobStatus / SP_UpdateAdminJobStatus always stamped Sent_Date;
+-- this is that behaviour restored.
+--
+-- COALESCE (rather than the legacy unconditional NOW()) so re-selecting
+-- SUBMITTED on an already-submitted job does not silently move it into the
+-- current billing month.
 DROP PROCEDURE IF EXISTS `sp_SetJobStatusDirect`$$
 CREATE PROCEDURE `sp_SetJobStatusDirect`(
   IN pJobNo VARCHAR(255), IN pStatus VARCHAR(100), IN pUpdatedBy VARCHAR(80)
 )
 BEGIN
-  UPDATE jobs
-     SET Status = pStatus, Updated_By = pUpdatedBy, Updated_Date = NOW()
-   WHERE TSS_Job_No = pJobNo;
+  IF pStatus = 'SUBMITTED' THEN
+    UPDATE jobs
+       SET Status       = pStatus,
+           Sent_Date    = COALESCE(Sent_Date, NOW()),
+           Updated_By   = pUpdatedBy,
+           Updated_Date = NOW()
+     WHERE TSS_Job_No = pJobNo;
+  ELSE
+    -- Un-submitting withdraws the job from billing, same as legacy.
+    UPDATE jobs
+       SET Status       = pStatus,
+           Sent_Date    = NULL,
+           Updated_By   = pUpdatedBy,
+           Updated_Date = NOW()
+     WHERE TSS_Job_No = pJobNo;
+  END IF;
 END$$
 
 -- Replaces inline UPDATE in POST /api/jms/jobs/:jobNo/expected-date
@@ -662,57 +688,49 @@ END$$
 -- ---------------------------------------------------------------------
 
 -- SP_GetTssNoforReport backs GET /api/jms/reports/tss-jobs (the job dropdown
--- on the Job Multipliers page). The version living in the DB required INNER
--- JOINs to job_survey_date and locations, so a job that had been submitted
--- but didn't yet have survey timings or location rows entered would
--- silently never appear in the list.
+-- on the Job Multipliers page).
 --
--- It also filtered on Sent_Date being non-null and in the selected
--- month/year. That's wrong: SP_UpdateJob (PUT /api/jms/jobs/:jobNo, the
--- "Update Job" form) sets Sent_Date from whatever the form's Sent Date
--- field holds, NOT from NOW() — so a job can end up Status='SUBMITTED'
--- with Sent_Date still NULL if that field was left blank. (Only the
--- status-only endpoint, SP_UpdateJobStatus, always stamps NOW().)
+-- This must return EXACTLY the set of jobs SP_GetReportBillingFinal can show
+-- for the same client/month/year. Anything listed here but not billable is a
+-- job an operator can enter multipliers against and then never find on the
+-- Billing Report.
 --
--- Fix: gate on Status='SUBMITTED' directly — that's the real "has this
--- job been submitted" signal. Sent_Date is only used to narrow by
--- month/year when it happens to be set; a submitted job with no Sent_Date
--- is included regardless of the month/year filter, since there's no date
--- to compare it against.
+-- An earlier revision loosened this to `Status='SUBMITTED' AND (Sent_Date IS
+-- NULL OR month/year matches)` to work around jobs that were stuck
+-- Status='SUBMITTED' with Sent_Date NULL. That broke both halves of the
+-- contract: those jobs then appeared under *every* month/year (nothing to
+-- filter on), and they still could not be billed, because
+-- SP_GetReportBillingFinal keys strictly on MONTH/YEAR(Sent_Date).
 --
--- The Node backend only ever calls this with palljobs='Yes' (see the
--- "Always calls proc with Yes" comment on GET /api/jms/reports/tss-jobs)
--- and does the already-billed filtering itself in app code to sidestep the
--- NOT IN + NULL trap in the original "No" branch below.
+-- The NULL Sent_Date state is now fixed at the source instead - see
+-- sp_SetJobStatusDirect above and SP_UpdateJob - so this can go back to
+-- matching the billing report exactly.
+--
+-- Differences from the legacy DB version, both behaviour-preserving:
+--   * EXISTS instead of comma-joining job_survey_date and locations, so the
+--     row count cannot multiply out.
+--   * NOT EXISTS instead of NOT IN, which sidesteps the SQL NULL trap - one
+--     job_location_multiplier row with TSS_Job_No NULL makes `NOT IN` return
+--     UNKNOWN for every row and the "No" branch silently return nothing.
 DROP PROCEDURE IF EXISTS `SP_GetTssNoforReport`$$
 CREATE PROCEDURE `SP_GetTssNoforReport`(
   IN pClient_Name VARCHAR(30), IN palljobs VARCHAR(30), IN pmonth INT, IN pyear INT
 )
 BEGIN
-  IF palljobs = 'Yes' THEN
-    SELECT DISTINCT jobs.tss_job_no
-    FROM jobs
-    WHERE jobs.client_id = pClient_Name
-      AND jobs.Status = 'SUBMITTED'
-      AND (
-        jobs.sent_date IS NULL
-        OR (MONTH(jobs.sent_date) = pmonth AND YEAR(jobs.sent_date) = pyear)
-      )
-    ORDER BY jobs.tss_job_no;
-  ELSE
-    SELECT DISTINCT jobs.tss_job_no
-    FROM jobs
-    WHERE jobs.client_id = pClient_Name
-      AND jobs.Status = 'SUBMITTED'
-      AND (
-        jobs.sent_date IS NULL
-        OR (MONTH(jobs.sent_date) = pmonth AND YEAR(jobs.sent_date) = pyear)
-      )
-      AND jobs.tss_job_no NOT IN (
-        SELECT DISTINCT tss_job_no FROM job_location_multiplier WHERE tss_job_no IS NOT NULL
-      )
-    ORDER BY jobs.tss_job_no;
-  END IF;
+  SELECT DISTINCT j.TSS_Job_No
+    FROM jobs j
+   WHERE j.Client_ID = pClient_Name
+     AND j.Sent_Date IS NOT NULL
+     AND MONTH(j.Sent_Date) = pmonth
+     AND YEAR(j.Sent_Date)  = pyear
+     -- billing needs survey timings to derive hours; multipliers need locations
+     AND EXISTS (SELECT 1 FROM job_survey_date sd WHERE sd.TSS_Job_No = j.TSS_Job_No)
+     AND EXISTS (SELECT 1 FROM locations       l  WHERE l.TSS_Job_No  = j.TSS_Job_No)
+     -- palljobs='No' => only jobs with no multipliers entered yet
+     AND (palljobs = 'Yes'
+          OR NOT EXISTS (SELECT 1 FROM job_location_multiplier m
+                          WHERE m.TSS_Job_No = j.TSS_Job_No))
+   ORDER BY j.TSS_Job_No;
 END$$
 
 DELIMITER ;
@@ -720,4 +738,3 @@ DELIMITER ;
 -- =====================================================================
 -- End of file
 -- =====================================================================
-claude --resume 68c4c51b-ed96-4ca1-bb01-a082b7448f0c
