@@ -9,7 +9,7 @@ const PORT = 9000;
 // Required because this app runs behind a reverse proxy. Without it req.ip is
 // the proxy's address for EVERY request, which would make the login rate
 // limiter below count all users into a single bucket and lock everyone out
-// after 10 failed attempts from anyone. If this app is ever served directly
+// after 50 failed attempts from anyone. If this app is ever served directly
 // (no proxy), set this to false instead.
 app.set('trust proxy', 1);
 app.use(express.json({ limit: "10mb" }));
@@ -107,7 +107,7 @@ const rateLimit = ({ windowMs, max, keyPrefix }) => (req, res, next) => {
   }
   next();
 };
-const loginRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, max: 10, keyPrefix: 'login' });
+const loginRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, max: 50, keyPrefix: 'login' });
 
 // For client-role users, force the requested clientId to one they own.
 // Returns the effective clientId string, or null if the request is not allowed.
