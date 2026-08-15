@@ -90,16 +90,21 @@ BEGIN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'A client with that name already exists';
   END IF;
 
+  -- Blank/zero means "not supplied", so the existing value is kept rather
+  -- than overwritten. The Manage Clients screen submits the name only, and
+  -- without this an edit there would wipe the contact and address columns of
+  -- every client it touched. The trade-off is that these fields cannot be
+  -- cleared through this procedure - only changed.
   UPDATE clients
      SET Client_Name         = pClientName,
-         Contact_Person_Name = COALESCE(pContactPerson, ''),
-         EMail               = COALESCE(pEmail, ''),
-         Contact_No1         = COALESCE(pContactNo, 0),
-         Address             = COALESCE(pAddress, ''),
-         City                = COALESCE(pCity, ''),
-         State               = COALESCE(pState, ''),
-         Postal              = COALESCE(pPostal, 0),
-         Country             = COALESCE(pCountry, '')
+         Contact_Person_Name = COALESCE(NULLIF(pContactPerson, ''), Contact_Person_Name),
+         EMail               = COALESCE(NULLIF(pEmail, ''), EMail),
+         Contact_No1         = COALESCE(NULLIF(pContactNo, 0), Contact_No1),
+         Address             = COALESCE(NULLIF(pAddress, ''), Address),
+         City                = COALESCE(NULLIF(pCity, ''), City),
+         State               = COALESCE(NULLIF(pState, ''), State),
+         Postal              = COALESCE(NULLIF(pPostal, 0), Postal),
+         Country             = COALESCE(NULLIF(pCountry, ''), Country)
    WHERE Client_ID = pClientId;
 END$$
 
