@@ -84,12 +84,25 @@ const ROLES_STAFF = ['admin', 'htpl_admin', 'htpl_user'];        // staff add/up
 const ROLES_PAYROLL = ['admin'];                                 // salary / payroll
 const ROLES_ATTENDANCE_WRITE = ['admin', 'htpl_admin', 'staff_admin', 'group'];  // edit attendance
 const ROLES_JOB_WRITE = ['admin', 'htpl_admin', 'htpl_user', 'staff_admin'];    // job mutations
+const ROLES_MANAGE_REFDATA = ['admin', 'htpl_admin'];            // clients / job types / location types
 
 // Generic DB error responder: log full detail on the server, return a generic
 // message to the client (no schema / stored-procedure details leaked).
 const dbError = (res, err, context) => {
   if (context) console.error(context, err && err.message ? err.message : err);
   return res.status(500).json({ error: 'A server error occurred. Please try again.' });
+};
+
+// The reference-data procedures raise SQLSTATE '45000' for validation the
+// operator can act on ("already exists", "not found"). Those messages are
+// authored in reference_data_procedures.sql, not built from user input, so
+// they are safe to return; anything else falls through to the generic 500.
+const refDataError = (res, err, context) => {
+  if (err && err.sqlState === '45000') {
+    const message = err.sqlMessage || err.message || 'Invalid request';
+    return res.status(/not found/i.test(message) ? 404 : 409).json({ error: message });
+  }
+  return dbError(res, err, context);
 };
 
 // Simple in-memory fixed-window rate limiter (per IP + key prefix).
@@ -1553,6 +1566,114 @@ app.get('/api/jms/ic-types', verifyToken, (req, res) => {
     }
     res.json(results[0]);
   });
+});
+
+// =====================================================================
+// Reference data maintenance - clients, job types, location (IC) types
+// =====================================================================
+// Backs the three "Manage Jobs" admin screens. Restricted to admin and
+// htpl_admin (Job Admin).
+//
+// ADD and UPDATE only, by design - see reference_data_procedures.sql. The
+// schema has nothing stopping a referenced row from being deleted, so a
+// delete endpoint would silently orphan live jobs.
+//
+// The procedures these call must be applied to each database first:
+//   mysql -u <user> -p <db> < backend/reference_data_procedures.sql
+
+const trimmed = (value) => (typeof value === 'string' ? value.trim() : '');
+
+// ----- CLIENTS -----
+app.post('/api/jms/clients', verifyToken, requireRole(...ROLES_MANAGE_REFDATA), (req, res) => {
+  const { clientName, contactPerson, email, contactNo, address, city, state, postal, country } = req.body;
+  if (!trimmed(clientName)) return res.status(400).json({ error: 'Client name is required' });
+
+  db.query(
+    "CALL SP_AddClient(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    [
+      trimmed(clientName), trimmed(contactPerson), trimmed(email),
+      Number(contactNo) || 0, trimmed(address), trimmed(city),
+      trimmed(state), Number(postal) || 0, trimmed(country),
+    ],
+    (err, results) => {
+      if (err) return refDataError(res, err, 'POST /api/jms/clients');
+      res.status(201).json({ success: true, client: (results[0] || [])[0] || null });
+    }
+  );
+});
+
+app.put('/api/jms/clients/:clientId', verifyToken, requireRole(...ROLES_MANAGE_REFDATA), (req, res) => {
+  const { clientId } = req.params;
+  const { clientName, contactPerson, email, contactNo, address, city, state, postal, country } = req.body;
+  if (!trimmed(clientName)) return res.status(400).json({ error: 'Client name is required' });
+
+  db.query(
+    "CALL SP_UpdateClient(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    [
+      Number(clientId), trimmed(clientName), trimmed(contactPerson), trimmed(email),
+      Number(contactNo) || 0, trimmed(address), trimmed(city),
+      trimmed(state), Number(postal) || 0, trimmed(country),
+    ],
+    (err) => {
+      if (err) return refDataError(res, err, 'PUT /api/jms/clients/:clientId');
+      res.json({ success: true });
+    }
+  );
+});
+
+// ----- JOB TYPES -----
+app.post('/api/jms/job-types', verifyToken, requireRole(...ROLES_MANAGE_REFDATA), (req, res) => {
+  const { jobType, jobDesc } = req.body;
+  if (!trimmed(jobType)) return res.status(400).json({ error: 'Job type is required' });
+
+  db.query("CALL SP_AddJobType(?, ?)", [trimmed(jobType), trimmed(jobDesc)], (err, results) => {
+    if (err) return refDataError(res, err, 'POST /api/jms/job-types');
+    res.status(201).json({ success: true, jobType: (results[0] || [])[0] || null });
+  });
+});
+
+// Renaming retags every job holding the old text - jobs.Job_Type stores the
+// label, not the id. JobsRetagged is returned so the UI can report it.
+app.put('/api/jms/job-types/:jobTypeId', verifyToken, requireRole(...ROLES_MANAGE_REFDATA), (req, res) => {
+  const { jobTypeId } = req.params;
+  const { jobType, jobDesc } = req.body;
+  if (!trimmed(jobType)) return res.status(400).json({ error: 'Job type is required' });
+
+  db.query(
+    "CALL SP_UpdateJobType(?, ?, ?)",
+    [Number(jobTypeId), trimmed(jobType), trimmed(jobDesc)],
+    (err, results) => {
+      if (err) return refDataError(res, err, 'PUT /api/jms/job-types/:jobTypeId');
+      res.json({ success: true, jobsRetagged: (results[0] || [])[0]?.JobsRetagged ?? 0 });
+    }
+  );
+});
+
+// ----- LOCATION (IC) TYPES -----
+app.post('/api/jms/ic-types', verifyToken, requireRole(...ROLES_MANAGE_REFDATA), (req, res) => {
+  const { icType } = req.body;
+  if (!trimmed(icType)) return res.status(400).json({ error: 'Location type is required' });
+
+  db.query("CALL SP_AddLocationType(?)", [trimmed(icType)], (err, results) => {
+    if (err) return refDataError(res, err, 'POST /api/jms/ic-types');
+    res.status(201).json({ success: true, icType: (results[0] || [])[0] || null });
+  });
+});
+
+// Same cascade as job types, against locations.IC_Type.
+app.put('/api/jms/ic-types/:icTypeId', verifyToken, requireRole(...ROLES_MANAGE_REFDATA), (req, res) => {
+  const { icTypeId } = req.params;
+  const { icType } = req.body;
+  if (!trimmed(icType)) return res.status(400).json({ error: 'Location type is required' });
+
+  db.query(
+    "CALL SP_UpdateLocationType(?, ?)",
+    [Number(icTypeId), trimmed(icType)],
+    (err, results) => {
+      if (err) return refDataError(res, err, 'PUT /api/jms/ic-types/:icTypeId');
+      res.json({ success: true, locationsRetagged: (results[0] || [])[0]?.LocationsRetagged ?? 0 });
+    }
+  );
 });
 
 // ----- JOBS -----
