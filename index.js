@@ -84,7 +84,7 @@ const ROLES_STAFF = ['admin', 'htpl_admin', 'htpl_user'];        // staff add/up
 const ROLES_PAYROLL = ['admin'];                                 // salary / payroll
 const ROLES_ATTENDANCE_WRITE = ['admin', 'htpl_admin', 'staff_admin', 'group'];  // edit attendance
 const ROLES_JOB_WRITE = ['admin', 'htpl_admin', 'htpl_user', 'staff_admin'];    // job mutations
-const ROLES_MANAGE_REFDATA = ['admin', 'htpl_admin'];            // clients / job types / location types
+const ROLES_MANAGE_REFDATA = ['admin'];                          // clients / job types / location types (Job Administration - admin only)
 
 // Generic DB error responder: log full detail on the server, return a generic
 // message to the client (no schema / stored-procedure details leaked).
