@@ -3291,6 +3291,100 @@ const parseDateParts = (dateStr) => {
   return { year, month, day };
 };
 
+// =====================================================================
+// Job time tracking helpers (see migration/15_staff_job_time_tracking.sql)
+//
+// TERMINOLOGY, taken from the supervisor's paper sheet:
+//   "DE Start / End"    = start_datetime / finish_datetime. Wall-clock
+//                         data-entry LABOUR. Aliased de_start / de_finish.
+//   "Video Start / End" = the segment of survey FOOTAGE processed.
+// They are different numbers and must never be substituted for one another.
+//
+// Durations always cross this boundary as *_seconds (INT). Never decimal
+// hours - the sheet writes H.MM ("3.45" is 3h45m) while the billing
+// procedures write decimal hours (3h45m is 3.75), and the two are
+// confusable. Formatting happens in the UI.
+// =====================================================================
+
+// Video times are times-of-day, and the sheet writes end-of-day as "24:00".
+// MySQL's TIME type accepts '24:00:00', and the procedures anchor it onto the
+// survey period's own date, so it becomes midnight of the next day with no
+// special case. Anything past 24:00 is rejected here rather than silently
+// wrapping inside MySQL.
+const parseVideoTime = (value) => {
+  if (value === undefined || value === null || value === '') return null;
+  const m = String(value).trim().match(/^(\d{1,2}):([0-5]\d)(?::([0-5]\d))?$/);
+  if (!m) return undefined; // undefined = malformed, distinct from "not supplied"
+  const h = parseInt(m[1], 10);
+  const mi = parseInt(m[2], 10);
+  const s = m[3] ? parseInt(m[3], 10) : 0;
+  if (h > 24 || (h === 24 && (mi > 0 || s > 0))) return undefined;
+  return `${String(h).padStart(2, '0')}:${String(mi).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+};
+
+// "YYYY-MM-DD HH:MM[:SS]" or the ISO "T" form, kept as a literal wall clock.
+// Deliberately NOT passed through new Date(): these are wall-clock labels, and
+// constructing a Date here would re-introduce exactly the timezone shift that
+// toWallClock (index.js ~2099) exists to undo.
+const parseWallClockDateTime = (value) => {
+  if (value === undefined || value === null || value === '') return null;
+  const m = String(value).trim()
+    .match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):([0-5]\d)(?::([0-5]\d))?$/);
+  if (!m) return undefined;
+  const [, y, mo, d, h, mi, s] = m;
+  if (+mo < 1 || +mo > 12 || +d < 1 || +d > 31 || +h > 23) return undefined;
+  return `${y}-${mo}-${d} ${h}:${mi}:${s || '00'}`;
+};
+
+// Group resolution for REPORTS.
+//
+// resolveEffectiveGroupId cannot be reused as-is: it hard-fails an admin with
+// 400 when groupId is absent (index.js ~3193), which is precisely the
+// "all groups" case a cross-group report exists to serve. Admin may span
+// groups (null => every group); everyone else delegates to the existing
+// helper, so there is still exactly ONE place that decides membership.
+const resolveReportGroupId = (req, requestedGroupId, callback) => {
+  if (req.userRole === 'admin') {
+    const raw = requestedGroupId;
+    if (raw === undefined || raw === null || raw === '' || raw === 'all') {
+      return callback(null, null);
+    }
+    const parsed = parseInt(raw, 10);
+    if (!parsed) {
+      const err = new Error('groupId must be a number or "all"');
+      err.status = 400;
+      return callback(err);
+    }
+    return callback(null, parsed);
+  }
+  return resolveEffectiveGroupId(req, requestedGroupId, callback);
+};
+
+// Ownership check shared by the session mutation routes. Admin may touch any
+// session; a group user only their own group's.
+const assertSessionInScope = (req, sessionId, callback) => {
+  db.query("CALL sp_GetAssignmentForFinish(?)", [sessionId], (err, callRows) => {
+    if (err) return callback(err);
+    const rows = callRows[0] || [];
+    if (!rows.length) {
+      const e = new Error('Session not found');
+      e.status = 404;
+      return callback(e);
+    }
+    if (req.userRole === 'admin') return callback(null);
+
+    resolveEffectiveGroupId(req, null, (groupErr, effectiveGroupId) => {
+      if (groupErr) return callback(groupErr);
+      if (rows[0].group_id !== effectiveGroupId) {
+        const e = new Error('You can only change sessions for your own group');
+        e.status = 403;
+        return callback(e);
+      }
+      return callback(null);
+    });
+  });
+};
+
 // Get present staff members for a group.
 // Staff mapping supports both:
 // 1) legacy direct mapping (StaffType == group_id)
@@ -3356,11 +3450,27 @@ app.get('/api/tss/group-staff-all', verifyToken, requireRole('admin', 'group'), 
   });
 });
 
-// Start a staff job assignment
+// Start a staff job assignment (DE clock starts now; video segment optional)
 app.post('/api/tss/staff-job-assign', verifyToken, requireRole('admin', 'group'), (req, res) => {
-  const { staffId, jobNo, locationId, groupId } = req.body;
+  const {
+    staffId, jobNo, locationId, groupId,
+    surveyDateId, videoStartTime, videoEndTime, notes, allowOverlap,
+  } = req.body;
+
   if (!staffId || !jobNo || !locationId) {
     return res.status(400).json({ error: 'staffId, jobNo, and locationId are required' });
+  }
+
+  const vStart = parseVideoTime(videoStartTime);
+  const vEnd = parseVideoTime(videoEndTime);
+  if (vStart === undefined || vEnd === undefined) {
+    return res.status(400).json({ error: 'Video times must be HH:MM (24:00 is allowed for end of day)' });
+  }
+
+  // Overriding the non-overlap rule is a deliberate act and must be
+  // attributable - the procedure records the reason in the audit journal.
+  if (allowOverlap && !String(notes || '').trim()) {
+    return res.status(400).json({ error: 'A note is required when allowing an overlapping video segment' });
   }
 
   resolveEffectiveGroupId(req, groupId, (groupErr, effectiveGroupId) => {
@@ -3370,30 +3480,39 @@ app.post('/api/tss/staff-job-assign', verifyToken, requireRole('admin', 'group')
     }
 
     db.query(
-      "CALL SP_StartStaffJobAssignment(?, ?, ?, ?, ?)",
-      [staffId, jobNo, locationId, req.userId, effectiveGroupId],
+      "CALL sp_StartStaffSession(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      [staffId, jobNo, locationId, surveyDateId || null, vStart, vEnd,
+       req.userId, effectiveGroupId, notes || null, allowOverlap ? 1 : 0],
       (err, results) => {
-        if (err) return dbError(res, err, 'POST /api/tss/staff-job-assign');
-        const newId = results?.[0]?.[0]?.id;
-        return res.json({ success: true, id: newId });
+        if (err) return refDataError(res, err, 'POST /api/tss/staff-job-assign');
+        const row = results?.[0]?.[0] || {};
+        return res.json({ success: true, id: row.id, ...row });
       }
     );
   });
 });
 
-// Finish a staff job assignment
+// Finish a staff job assignment (DE clock stops; records how far the
+// staffer got through the footage)
 app.put('/api/tss/staff-job-assign/:id/finish', verifyToken, requireRole('admin', 'group'), (req, res) => {
   const { id } = req.params;
+  const { videoEndTime, notes } = req.body || {};
+
+  const vEnd = parseVideoTime(videoEndTime);
+  if (vEnd === undefined) {
+    return res.status(400).json({ error: 'Video end time must be HH:MM (24:00 is allowed for end of day)' });
+  }
 
   const doFinish = () => {
-    db.query("CALL SP_FinishStaffJobAssignment(?)", [id], (err, results) => {
-      if (err) return dbError(res, err, 'PUT /api/tss/staff-job-assign/:id/finish');
-      const affected = results?.[0]?.[0]?.affected || 0;
-      if (affected === 0) {
-        return res.status(404).json({ error: 'Assignment not found or already finished' });
+    db.query(
+      "CALL sp_FinishStaffSession(?, ?, ?, ?)",
+      [id, vEnd, req.userId, notes || null],
+      (err, results) => {
+        if (err) return refDataError(res, err, 'PUT /api/tss/staff-job-assign/:id/finish');
+        const row = results?.[0]?.[0] || {};
+        return res.json({ success: true, ...row });
       }
-      return res.json({ success: true });
-    });
+    );
   };
 
   if (req.userRole === 'group') {
@@ -3462,6 +3581,335 @@ app.get('/api/tss/staff-job-assignments/by-date', verifyToken, requireRole('admi
       return res.json(results[0] || []);
     });
   });
+});
+
+// =====================================================================
+// Job Time Tracking
+//
+// Two axes, both from the supervisor's paper sheet:
+//   VIDEO = which segment of survey footage was processed -> job progress
+//   DE    = wall-clock labour time                        -> hours worked
+//
+// Durations cross this boundary as *_seconds. The procedures also emit a
+// display-only *_hhmm ('03:45'); never a decimal-hours column, which would
+// collide with the billing report's own convention.
+//
+// Datetimes arrive pre-formatted as 'YYYY-MM-DDTHH:MM:SS' from DATE_FORMAT
+// in SQL, so no toWallClock shim is needed here - and unlike the shim, it
+// cannot be forgotten on a new route.
+// =====================================================================
+
+// Job reference data: readable by anyone who can see jobs, not group-owned.
+const ROLES_JOB_TIME_READ = ['admin', 'group', 'htpl_admin', 'htpl_user', 'staff_admin'];
+
+// Survey windows for a job (the target: 09:00-20:00 = 11h per location)
+app.get('/api/tss/jobs/:jobNo/survey-windows', verifyToken, requireRole(...ROLES_JOB_TIME_READ), (req, res) => {
+  db.query("CALL sp_GetJobSurveyWindows(?)", [req.params.jobNo], (err, results) => {
+    if (err) return dbError(res, err, 'GET /api/tss/jobs/:jobNo/survey-windows');
+    return res.json({ periods: results[0] || [], totals: (results[1] || [])[0] || null });
+  });
+});
+
+// Progress for one (job, location): covered vs planned, and where to resume
+app.get('/api/tss/jobs/:jobNo/locations/:locationId/progress', verifyToken, requireRole(...ROLES_JOB_TIME_READ), (req, res) => {
+  db.query(
+    "CALL sp_GetJobLocationProgress(?, ?)",
+    [req.params.jobNo, req.params.locationId],
+    (err, results) => {
+      if (err) return dbError(res, err, 'GET /api/tss/jobs/:jobNo/locations/:locationId/progress');
+      return res.json({
+        periods: results[0] || [],
+        totals: (results[1] || [])[0] || null,
+        // Sessions that cannot be attributed to a survey period. Surfaced
+        // rather than dropped, so a zero is explained instead of mysterious.
+        unattributed: results[2] || [],
+      });
+    }
+  );
+});
+
+// Whole-job coverage: every location x every survey period
+app.get('/api/tss/jobs/:jobNo/coverage', verifyToken, requireRole(...ROLES_JOB_TIME_READ), (req, res) => {
+  db.query("CALL sp_GetJobCoverageSummary(?)", [req.params.jobNo], (err, results) => {
+    if (err) return dbError(res, err, 'GET /api/tss/jobs/:jobNo/coverage');
+    return res.json({
+      byLocationPeriod: results[0] || [],
+      byLocation: results[1] || [],
+      jobTotal: (results[2] || [])[0] || null,
+    });
+  });
+});
+
+// Backfill a completed session for a past day (the retrospective path the
+// paper process needs - a forgotten Start must not mean lost hours)
+app.post('/api/tss/staff-sessions/manual', verifyToken, requireRole('admin', 'group'), (req, res) => {
+  const {
+    staffId, jobNo, locationId, groupId, surveyDateId,
+    deStart, deFinish, videoStartTime, videoEndTime, reason, allowOverlap,
+  } = req.body;
+
+  if (!staffId || !jobNo || !locationId) {
+    return res.status(400).json({ error: 'staffId, jobNo, and locationId are required' });
+  }
+  if (!String(reason || '').trim()) {
+    return res.status(400).json({ error: 'A reason is required for a manual entry' });
+  }
+
+  const dStart = parseWallClockDateTime(deStart);
+  const dFinish = parseWallClockDateTime(deFinish);
+  if (dStart === undefined || dFinish === undefined) {
+    return res.status(400).json({ error: 'DE times must be YYYY-MM-DD HH:MM' });
+  }
+  if (!dStart || !dFinish) {
+    return res.status(400).json({ error: 'Both DE start and DE end times are required' });
+  }
+
+  const vStart = parseVideoTime(videoStartTime);
+  const vEnd = parseVideoTime(videoEndTime);
+  if (vStart === undefined || vEnd === undefined) {
+    return res.status(400).json({ error: 'Video times must be HH:MM (24:00 is allowed for end of day)' });
+  }
+
+  resolveEffectiveGroupId(req, groupId, (groupErr, effectiveGroupId) => {
+    if (groupErr) {
+      const status = groupErr.status || 500;
+      return res.status(status).json({ error: groupErr.message });
+    }
+
+    db.query(
+      "CALL sp_AddStaffSessionManual(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      [staffId, jobNo, locationId, surveyDateId || null, dStart, dFinish,
+       vStart, vEnd, req.userId, effectiveGroupId, reason, allowOverlap ? 1 : 0],
+      (err, results) => {
+        if (err) return refDataError(res, err, 'POST /api/tss/staff-sessions/manual');
+        const row = results?.[0]?.[0] || {};
+        return res.json({ success: true, id: row.id, ...row });
+      }
+    );
+  });
+});
+
+// Correct an existing session. Any omitted field is left unchanged.
+app.put('/api/tss/staff-sessions/:id', verifyToken, requireRole('admin', 'group'), (req, res) => {
+  const { id } = req.params;
+  const {
+    deStart, deFinish, videoStartTime, videoEndTime, surveyDateId, reason, allowOverlap,
+  } = req.body || {};
+
+  if (!String(reason || '').trim()) {
+    return res.status(400).json({ error: 'A reason is required when adjusting a session' });
+  }
+
+  const dStart = parseWallClockDateTime(deStart);
+  const dFinish = parseWallClockDateTime(deFinish);
+  if (dStart === undefined || dFinish === undefined) {
+    return res.status(400).json({ error: 'DE times must be YYYY-MM-DD HH:MM' });
+  }
+  const vStart = parseVideoTime(videoStartTime);
+  const vEnd = parseVideoTime(videoEndTime);
+  if (vStart === undefined || vEnd === undefined) {
+    return res.status(400).json({ error: 'Video times must be HH:MM (24:00 is allowed for end of day)' });
+  }
+
+  assertSessionInScope(req, id, (scopeErr) => {
+    if (scopeErr) {
+      const status = scopeErr.status || 500;
+      if (!scopeErr.status) return dbError(res, scopeErr, 'adjust session (scope check)');
+      return res.status(status).json({ error: scopeErr.message });
+    }
+
+    db.query(
+      "CALL sp_AdjustStaffSession(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      [id, dStart, dFinish, vStart, vEnd, surveyDateId || null,
+       req.userId, reason, allowOverlap ? 1 : 0],
+      (err, results) => {
+        if (err) return refDataError(res, err, 'PUT /api/tss/staff-sessions/:id');
+        return res.json({ success: true, ...(results?.[0]?.[0] || {}) });
+      }
+    );
+  });
+});
+
+// Abandon a session (the clean exit for one started in error or left open)
+app.put('/api/tss/staff-sessions/:id/abandon', verifyToken, requireRole('admin', 'group'), (req, res) => {
+  const { id } = req.params;
+  const { reason } = req.body || {};
+
+  if (!String(reason || '').trim()) {
+    return res.status(400).json({ error: 'A reason is required when abandoning a session' });
+  }
+
+  assertSessionInScope(req, id, (scopeErr) => {
+    if (scopeErr) {
+      const status = scopeErr.status || 500;
+      if (!scopeErr.status) return dbError(res, scopeErr, 'abandon session (scope check)');
+      return res.status(status).json({ error: scopeErr.message });
+    }
+
+    db.query(
+      "CALL sp_AbandonStaffSession(?, ?, ?)",
+      [id, req.userId, reason],
+      (err, results) => {
+        if (err) return refDataError(res, err, 'PUT /api/tss/staff-sessions/:id/abandon');
+        return res.json({ success: true, ...(results?.[0]?.[0] || {}) });
+      }
+    );
+  });
+});
+
+// Who changed a session, when, and what the values were before
+app.get('/api/tss/staff-sessions/:id/audit', verifyToken, requireRole('admin', 'group'), (req, res) => {
+  const { id } = req.params;
+
+  assertSessionInScope(req, id, (scopeErr) => {
+    if (scopeErr) {
+      const status = scopeErr.status || 500;
+      if (!scopeErr.status) return dbError(res, scopeErr, 'session audit (scope check)');
+      return res.status(status).json({ error: scopeErr.message });
+    }
+
+    db.query("CALL sp_GetStaffSessionAudit(?)", [id], (err, results) => {
+      if (err) return dbError(res, err, 'GET /api/tss/staff-sessions/:id/audit');
+      return res.json(results[0] || []);
+    });
+  });
+});
+
+// One day's sheet for a group - the digital replacement for the paper form
+app.get('/api/tss/day-sheet', verifyToken, requireRole('admin', 'group'), (req, res) => {
+  const { groupId } = req.query;
+  const targetDate = req.query.date || new Date().toISOString().slice(0, 10);
+  if (!parseDateParts(targetDate)) {
+    return res.status(400).json({ error: 'Invalid date format. Use YYYY-MM-DD' });
+  }
+
+  resolveEffectiveGroupId(req, groupId, (groupErr, effectiveGroupId) => {
+    if (groupErr) {
+      const status = groupErr.status || 500;
+      return res.status(status).json({ error: groupErr.message });
+    }
+
+    db.query(
+      "CALL sp_GetStaffDaySheet(?, ?)",
+      [effectiveGroupId, targetDate],
+      (err, results) => {
+        if (err) return dbError(res, err, 'GET /api/tss/day-sheet');
+        return res.json({
+          header: (results[0] || [])[0] || null,
+          rows: results[1] || [],
+          byStaff: results[2] || [],   // the sheet's right-margin totals
+          byJob: results[3] || [],     // the sheet's top-right rollup
+        });
+      }
+    );
+  });
+});
+
+// Hours per employee per job over a date range.
+// Admin may span every group (omit groupId, or pass "all"); a group user is
+// always pinned to their own.
+app.get('/api/tss/staff-time-report', verifyToken, requireRole('admin', 'group'), (req, res) => {
+  const { groupId, staffId, jobNo, from, to } = req.query;
+
+  if (!parseDateParts(from) || !parseDateParts(to)) {
+    return res.status(400).json({ error: 'from and to are required, as YYYY-MM-DD' });
+  }
+
+  resolveReportGroupId(req, groupId, (groupErr, effectiveGroupId) => {
+    if (groupErr) {
+      const status = groupErr.status || 500;
+      return res.status(status).json({ error: groupErr.message });
+    }
+
+    db.query(
+      "CALL sp_GetStaffTimeReport(?, ?, ?, ?, ?)",
+      [effectiveGroupId, staffId ? parseInt(staffId, 10) : null, jobNo || null, from, to],
+      (err, results) => {
+        if (err) return refDataError(res, err, 'GET /api/tss/staff-time-report');
+
+        db.query("CALL sp_GetTimeSettings()", (setErr, setRows) => {
+          const settings = {};
+          if (!setErr) {
+            (setRows[0] || []).forEach((s) => { settings[s.setting_key] = Number(s.setting_value); });
+          }
+          return res.json({
+            detail: results[0] || [],
+            byStaffDay: results[1] || [],
+            byStaff: results[2] || [],
+            byJob: results[3] || [],
+            // Echoed so the page can explain why 8h30m of DE reads as 8h.
+            meta: {
+              groupId: effectiveGroupId,
+              from,
+              to,
+              breakSeconds: settings.de_break_seconds ?? null,
+              breakMinDaySeconds: settings.de_break_min_day_seconds ?? null,
+            },
+          });
+        });
+      }
+    );
+  });
+});
+
+// Time policy knobs (lunch break length and friends)
+app.get('/api/tss/time-settings', verifyToken, requireRole('admin', 'group'), (req, res) => {
+  db.query("CALL sp_GetTimeSettings()", (err, results) => {
+    if (err) return dbError(res, err, 'GET /api/tss/time-settings');
+    return res.json(results[0] || []);
+  });
+});
+
+// Admin only: this moves everyone's paid hours.
+app.put('/api/tss/time-settings', verifyToken, requireRole('admin'), (req, res) => {
+  const { key, value } = req.body || {};
+  if (!key || value === undefined || value === null || value === '') {
+    return res.status(400).json({ error: 'key and value are required' });
+  }
+  if (!/^\d+$/.test(String(value))) {
+    return res.status(400).json({ error: 'value must be a whole number of seconds' });
+  }
+
+  db.query(
+    "CALL sp_SetTimeSetting(?, ?, ?)",
+    [key, String(value), req.userId],
+    (err, results) => {
+      if (err) return refDataError(res, err, 'PUT /api/tss/time-settings');
+      return res.json({ success: true, ...(results?.[0]?.[0] || {}) });
+    }
+  );
+});
+
+// Admin only: sweep sessions left open past the stale threshold.
+// Deliberately explicit rather than lazily triggered from a read route -
+// a GET must not mutate data, and the supervisor page polls.
+app.post('/api/tss/staff-sessions/auto-close', verifyToken, requireRole('admin'), (req, res) => {
+  const dryRun = req.body && req.body.dryRun ? 1 : 0;
+  db.query(
+    "CALL sp_AutoCloseStaleStaffSessions(?, ?)",
+    [req.userId, dryRun],
+    (err, results) => {
+      if (err) return dbError(res, err, 'POST /api/tss/staff-sessions/auto-close');
+      return res.json({
+        success: true,
+        sessions: results[0] || [],
+        summary: (results[1] || [])[0] || null,
+      });
+    }
+  );
+});
+
+// 404 handler for unmatched routes
+app.use((req, res) => {
+  res.status(404).json({ error: 'Not found' });
+});
+
+// Centralized error handler — logs full detail server-side, returns a generic message.
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  console.error('Unhandled error:', err && err.message ? err.message : err);
+  if (res.headersSent) return;
+  res.status(500).json({ error: 'A server error occurred. Please try again.' });
 });
 
 // Start Server
