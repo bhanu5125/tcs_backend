@@ -3518,6 +3518,12 @@ app.post('/api/tss/staff-job-assign', verifyToken, requireRole('admin', 'group')
 // start was known. It also stops the work clock and stores the difference.
 // The procedure re-checks the full video overlap here, because this is the
 // first point at which both ends of the segment exist.
+//
+// videoEndTime is REQUIRED whenever the session has a survey start to
+// measure from, but that check is NOT duplicated here: the route would have
+// to re-read the row to know, and sp_FinishStaffSession already has it in
+// hand. It SIGNALs, refDataError maps that to a 409 with the message. The
+// Finish screen stops it reaching the server in the first place.
 app.put('/api/tss/staff-job-assign/:id/finish', verifyToken, requireRole('admin', 'group'), (req, res) => {
   const { id } = req.params;
   const { videoEndTime, notes } = req.body || {};
