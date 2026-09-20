@@ -3450,7 +3450,12 @@ app.get('/api/tss/group-staff-all', verifyToken, requireRole('admin', 'group'), 
   });
 });
 
-// Start a staff job assignment (DE clock starts now; video segment optional)
+// Start a staff job assignment.
+//
+// The admin has already chosen the job, the location, ONE of that job's
+// survey timings (surveyDateId), and a slice inside it - both ends, up front.
+// This call stamps the work clock; Finish stamps the other end. A job with no
+// survey timings recorded still works, with the slice left empty.
 app.post('/api/tss/staff-job-assign', verifyToken, requireRole('admin', 'group'), (req, res) => {
   const {
     staffId, jobNo, locationId, groupId,
@@ -3464,7 +3469,24 @@ app.post('/api/tss/staff-job-assign', verifyToken, requireRole('admin', 'group')
   const vStart = parseVideoTime(videoStartTime);
   const vEnd = parseVideoTime(videoEndTime);
   if (vStart === undefined || vEnd === undefined) {
-    return res.status(400).json({ error: 'Video times must be HH:MM (24:00 is allowed for end of day)' });
+    return res.status(400).json({ error: 'Assigned times must be HH:MM (24:00 is allowed for end of day)' });
+  }
+  // Once a survey timing has been chosen, the assigned slice is mandatory —
+  // that is the whole point of the flow. Enforced here rather than in the
+  // procedure, because the procedure has to stay permissive for two callers
+  // that legitimately have no slice: a job with no survey timings recorded,
+  // and the legacy SP_StartStaffJobAssignment wrapper still used by the
+  // previously-deployed backend during the deploy window.
+  if (surveyDateId && (!vStart || !vEnd)) {
+    return res.status(400).json({
+      error: 'Assign both a from and a to time inside the selected survey timing',
+    });
+  }
+  // Half a range is never intentional, with or without a timing.
+  if ((vStart && !vEnd) || (!vStart && vEnd)) {
+    return res.status(400).json({
+      error: 'Assign both a from and a to time inside the selected survey timing',
+    });
   }
 
   // Overriding the non-overlap rule is a deliberate act and must be
@@ -3492,8 +3514,12 @@ app.post('/api/tss/staff-job-assign', verifyToken, requireRole('admin', 'group')
   });
 });
 
-// Finish a staff job assignment (DE clock stops; records how far the
-// staffer got through the footage)
+// Finish a staff job assignment.
+//
+// The assigned slice was fixed when the session was created, so this only
+// stops the work clock and stores the difference. videoEndTime stays
+// accepted for the case where the employee did not get through the whole
+// assigned slice and the admin is correcting it on the way out.
 app.put('/api/tss/staff-job-assign/:id/finish', verifyToken, requireRole('admin', 'group'), (req, res) => {
   const { id } = req.params;
   const { videoEndTime, notes } = req.body || {};
