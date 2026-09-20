@@ -3216,10 +3216,10 @@ app.get('/api/tss/group-staff-all', verifyToken, requireRole('admin', 'group'), 
 
 // Start a staff job assignment.
 //
-// The admin has already chosen the job, the location, ONE of that job's
-// survey timings (surveyDateId), and a slice inside it - both ends, up front.
-// This call stamps the work clock; Finish stamps the other end. A job with no
-// survey timings recorded still works, with the slice left empty.
+// The admin has chosen the job, the location, ONE of that job's survey
+// timings (surveyDateId), and the point in that footage the employee is
+// starting from. How far they get is NOT known yet - Finish captures the end.
+// A job with no survey timings recorded still works, with the slice empty.
 app.post('/api/tss/staff-job-assign', verifyToken, requireRole('admin', 'group'), (req, res) => {
   const {
     staffId, jobNo, locationId, groupId,
@@ -3235,21 +3235,19 @@ app.post('/api/tss/staff-job-assign', verifyToken, requireRole('admin', 'group')
   if (vStart === undefined || vEnd === undefined) {
     return res.status(400).json({ error: 'Assigned times must be HH:MM (24:00 is allowed for end of day)' });
   }
-  // Once a survey timing has been chosen, the assigned slice is mandatory —
-  // that is the whole point of the flow. Enforced here rather than in the
-  // procedure, because the procedure has to stay permissive for two callers
-  // that legitimately have no slice: a job with no survey timings recorded,
-  // and the legacy SP_StartStaffJobAssignment wrapper still used by the
-  // previously-deployed backend during the deploy window.
-  if (surveyDateId && (!vStart || !vEnd)) {
+  // Only the START is required at assign time. Nobody knows how far the
+  // employee will get, so the end is captured at Finish. A start with no end
+  // is therefore the normal shape of an open session, not an error.
+  if (surveyDateId && !vStart) {
     return res.status(400).json({
-      error: 'Assign both a from and a to time inside the selected survey timing',
+      error: 'Enter the survey time this employee is starting from',
     });
   }
-  // Half a range is never intentional, with or without a timing.
-  if ((vStart && !vEnd) || (!vStart && vEnd)) {
+  // An end with no start is the one meaningless combination - nothing to
+  // measure it from.
+  if (vEnd && !vStart) {
     return res.status(400).json({
-      error: 'Assign both a from and a to time inside the selected survey timing',
+      error: 'A survey end time needs a start time to measure from',
     });
   }
 
@@ -3280,10 +3278,10 @@ app.post('/api/tss/staff-job-assign', verifyToken, requireRole('admin', 'group')
 
 // Finish a staff job assignment.
 //
-// The assigned slice was fixed when the session was created, so this only
-// stops the work clock and stores the difference. videoEndTime stays
-// accepted for the case where the employee did not get through the whole
-// assigned slice and the admin is correcting it on the way out.
+// This is where the survey END time is recorded - at assign time only the
+// start was known. It also stops the work clock and stores the difference.
+// The procedure re-checks the full video overlap here, because this is the
+// first point at which both ends of the segment exist.
 app.put('/api/tss/staff-job-assign/:id/finish', verifyToken, requireRole('admin', 'group'), (req, res) => {
   const { id } = req.params;
   const { videoEndTime, notes } = req.body || {};
