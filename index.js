@@ -2278,7 +2278,20 @@ app.post('/api/jms/jobs/:jobNo/survey-dates', verifyToken, requireRole('admin', 
 // Update job survey date
 app.put('/api/jms/jobs/:jobNo/survey-dates', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user', 'staff_admin'), (req, res) => {
   const { jobNo } = req.params;
-  const { surveyStartTime, surveyEndTime, surveyPeriodNo } = req.body;
+  const { surveyStartTime, surveyEndTime, surveyPeriodNo, surveyDateId } = req.body;
+
+  // With an id, update that exact row. Without one, fall back to the legacy upsert keyed on
+  // period number, which clients built before migration/20 still send.
+  if (surveyDateId) {
+    return db.query(
+      "CALL SP_UpdateJob_Survey_DateById(?, ?, ?, ?, ?)",
+      [jobNo, surveyDateId, surveyStartTime, surveyEndTime, surveyPeriodNo || 1],
+      (err) => {
+        if (err) return refDataError(res, err, 'PUT /api/jms/jobs/:jobNo/survey-dates');
+        res.json({ success: true, message: 'Survey date updated successfully' });
+      }
+    );
+  }
 
   db.query(
     "CALL SP_UpdateJob_Survey_Date(?, ?, ?, ?)",
@@ -2289,6 +2302,25 @@ app.put('/api/jms/jobs/:jobNo/survey-dates', verifyToken, requireRole('admin', '
         return res.status(500).json({ error: 'Database error', details: err.message });
       }
       res.json({ success: true, message: 'Survey date updated successfully' });
+    }
+  );
+});
+
+// Delete one survey timing by its Job_Survey_Date_id (part of the update-job save flow, see
+// UpdateJob.jsx). Refused with 409 if staff time sessions reference it.
+app.delete('/api/jms/jobs/:jobNo/survey-dates/:surveyDateId', verifyToken, requireRole('admin', 'htpl_admin', 'htpl_user', 'staff_admin'), (req, res) => {
+  const { jobNo } = req.params;
+  const surveyDateId = parseInt(req.params.surveyDateId, 10);
+  if (!Number.isInteger(surveyDateId) || surveyDateId <= 0) {
+    return res.status(400).json({ error: 'Invalid survey timing id' });
+  }
+
+  db.query(
+    "CALL SP_DeleteJob_Survey_Date(?, ?)",
+    [jobNo, surveyDateId],
+    (err) => {
+      if (err) return refDataError(res, err, 'DELETE /api/jms/jobs/:jobNo/survey-dates/:surveyDateId');
+      res.json({ success: true, message: 'Survey date deleted successfully' });
     }
   );
 });
