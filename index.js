@@ -2282,8 +2282,10 @@ app.put('/api/jms/jobs/:jobNo/survey-dates', verifyToken, requireRole('admin', '
 
   // With an id, update that exact row. Without one, fall back to the legacy upsert keyed on
   // period number, which clients built before migration/20 still send.
+  // Never `return db.query(...)` from a handler: Express 5 treats the returned Query as a
+  // promise, calls its .then (which mysql2 makes throw), and answers 500 before the query ends.
   if (surveyDateId) {
-    return db.query(
+    db.query(
       "CALL SP_UpdateJob_Survey_DateById(?, ?, ?, ?, ?)",
       [jobNo, surveyDateId, surveyStartTime, surveyEndTime, surveyPeriodNo || 1],
       (err) => {
@@ -2291,6 +2293,7 @@ app.put('/api/jms/jobs/:jobNo/survey-dates', verifyToken, requireRole('admin', '
         res.json({ success: true, message: 'Survey date updated successfully' });
       }
     );
+    return;
   }
 
   db.query(
