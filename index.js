@@ -3459,17 +3459,26 @@ app.get('/api/tss/group-staff-all', verifyToken, requireRole('admin', 'group'), 
 app.post('/api/tss/staff-job-assign', verifyToken, requireRole('admin', 'group'), (req, res) => {
   const {
     staffId, jobNo, locationId, groupId,
-    surveyDateId, videoStartTime, videoEndTime, notes, allowOverlap,
+    surveyDateId, videoStart, videoEnd, notes, allowOverlap, qaCheck,
   } = req.body;
 
-  if (!staffId || !jobNo || !locationId) {
+  // QA Check is picked in the Job No list instead of a job number, so it
+  // needs no location or survey slice (migration 22).
+  const isQa = !!qaCheck;
+  if (!staffId) {
+    return res.status(400).json({ error: 'staffId is required' });
+  }
+  if (!isQa && (!jobNo || !locationId)) {
     return res.status(400).json({ error: 'staffId, jobNo, and locationId are required' });
   }
 
-  const vStart = parseVideoTime(videoStartTime);
-  const vEnd = parseVideoTime(videoEndTime);
+  // Survey marks carry the DATE as well as the time (migration 23): a survey
+  // timing can span several days, so "10:00" alone cannot say which day of
+  // footage is meant. The UI turns the sheet's 24:00 into 00:00 next day.
+  const vStart = parseWallClockDateTime(videoStart);
+  const vEnd = parseWallClockDateTime(videoEnd);
   if (vStart === undefined || vEnd === undefined) {
-    return res.status(400).json({ error: 'Assigned times must be HH:MM (24:00 is allowed for end of day)' });
+    return res.status(400).json({ error: 'Survey times must be YYYY-MM-DD HH:MM' });
   }
   // Only the START is required at assign time. Nobody knows how far the
   // employee will get, so the end is captured at Finish. A start with no end
@@ -3499,10 +3508,15 @@ app.post('/api/tss/staff-job-assign', verifyToken, requireRole('admin', 'group')
       return res.status(status).json({ error: groupErr.message });
     }
 
+    // pQaCheck (11th): 1 = QA Check session. The procedure stores it as
+    // job 'QA Check' with no location or survey slice.
     db.query(
-      "CALL sp_StartStaffSession(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      [staffId, jobNo, locationId, surveyDateId || null, vStart, vEnd,
-       req.userId, effectiveGroupId, notes || null, allowOverlap ? 1 : 0],
+      "CALL sp_StartStaffSession(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      isQa
+        ? [staffId, null, null, null, null, null,
+           req.userId, effectiveGroupId, notes || null, 0, 1]
+        : [staffId, jobNo, locationId, surveyDateId || null, vStart, vEnd,
+           req.userId, effectiveGroupId, notes || null, allowOverlap ? 1 : 0, 0],
       (err, results) => {
         if (err) return refDataError(res, err, 'POST /api/tss/staff-job-assign');
         const row = results?.[0]?.[0] || {};
@@ -3519,18 +3533,19 @@ app.post('/api/tss/staff-job-assign', verifyToken, requireRole('admin', 'group')
 // The procedure re-checks the full video overlap here, because this is the
 // first point at which both ends of the segment exist.
 //
-// videoEndTime is REQUIRED whenever the session has a survey start to
+// videoEnd is REQUIRED whenever the session has a survey start to
 // measure from, but that check is NOT duplicated here: the route would have
 // to re-read the row to know, and sp_FinishStaffSession already has it in
 // hand. It SIGNALs, refDataError maps that to a 409 with the message. The
 // Finish screen stops it reaching the server in the first place.
 app.put('/api/tss/staff-job-assign/:id/finish', verifyToken, requireRole('admin', 'group'), (req, res) => {
   const { id } = req.params;
-  const { videoEndTime, notes } = req.body || {};
+  const { videoEnd, notes } = req.body || {};
 
-  const vEnd = parseVideoTime(videoEndTime);
+  // Date + time, as at Start (migration 23).
+  const vEnd = parseWallClockDateTime(videoEnd);
   if (vEnd === undefined) {
-    return res.status(400).json({ error: 'Video end time must be HH:MM (24:00 is allowed for end of day)' });
+    return res.status(400).json({ error: 'Survey end time must be YYYY-MM-DD HH:MM' });
   }
 
   const doFinish = () => {
