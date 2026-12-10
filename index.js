@@ -649,9 +649,14 @@ function verifyToken(req, res, next) {
 // production frontend passes response.data.user through wholesale, so the
 // extra fields are inert until the new frontend ships.
 app.post("/api/login", loginRateLimit, async (req, res) => {
-  const { username, password } = req.body;
+  const { username, password, passwordHash } = req.body;
 
-  if (!username || !password) {
+  // Direct-login links (/login?login=<user>&pass=<SHA1 hash>) send the stored
+  // SHA1 hash instead of the plain password, as HTPL Login.aspx did. Only a
+  // well-formed 40-hex-char value is considered.
+  const isHashLogin = !password && typeof passwordHash === 'string' && /^[0-9a-fA-F]{40}$/.test(passwordHash);
+
+  if (!username || (!password && !isHashLogin)) {
     return res.status(400).json({ message: "Username and password are required" });
   }
 
@@ -665,7 +670,18 @@ app.post("/api/login", loginRateLimit, async (req, res) => {
 
       // Support both bcrypt (current) and legacy SHA1 (ported HTPL accounts)
       let isMatch = false;
-      if (user.Password.startsWith('$2a$') || user.Password.startsWith('$2b$') || user.Password.startsWith('$2y$')) {
+      const isBcrypt = user.Password.startsWith('$2a$') || user.Password.startsWith('$2b$') || user.Password.startsWith('$2y$');
+      if (isHashLogin) {
+        // Hash login is restricted to CLIENT accounts (UserGroupId 4). The
+        // stored hash becomes a password-equivalent here, and DB dumps holding
+        // every user's hash exist - so admin/staff accounts must never be
+        // reachable this way. bcrypt-stored passwords can't match either.
+        if (Number(user.UserGroupId) !== 4 || isBcrypt) return invalid();
+        const crypto = require('crypto');
+        const given = Buffer.from(passwordHash.toUpperCase());
+        const stored = Buffer.from(String(user.Password).toUpperCase());
+        isMatch = given.length === stored.length && crypto.timingSafeEqual(given, stored);
+      } else if (isBcrypt) {
         isMatch = await bcrypt.compare(password, user.Password);
       } else {
         const crypto = require('crypto');
